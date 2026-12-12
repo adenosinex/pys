@@ -58,6 +58,9 @@ COOKIE_FILE = os.path.join(DATA_DIR, "youtube-cookies.txt")
 YTDLP_PATH = os.environ.get("YTDLP_BIN") or os.path.join(BIN_DIR, "yt-dlp")
 YTDLP_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"
 DENO_URL = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip"
+# Shared platform runtime (2026-12-08): one deno for all projects, so the
+# runtime is not duplicated inside each project's code tree.
+SHARED_DENO = "/srv/apphub/bin/deno"
 YTDLP_MAX_AGE = 14 * 24 * 3600
 
 RETENTION_SEC = int(float(os.environ.get("RETENTION_HOURS", "24")) * 3600)
@@ -279,7 +282,10 @@ _deno_lock = threading.Lock()
 def ensure_deno():
     """yt-dlp needs a JS runtime for the full YouTube format list; without
     one, some videos offer no audio formats at all ('Requested format is
-    not available'). Best-effort: return the deno path or None."""
+    not available'). Best-effort: shared platform deno first, else this
+    project's own deno; return the deno path or None."""
+    if os.path.isfile(SHARED_DENO) and os.access(SHARED_DENO, os.X_OK):
+        return SHARED_DENO
     path = os.path.join(BIN_DIR, "deno")
     with _deno_lock:
         try:
