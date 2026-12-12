@@ -22,7 +22,10 @@ Three layers, files never move after ingest:
 """
 
 import base64
+import codecs
 import hashlib
+import struct
+import zlib
 import html
 import http.client
 import json
@@ -162,6 +165,22 @@ def init_db():
             ON entries(hash);
         CREATE TABLE IF NOT EXISTS kv (
             key TEXT PRIMARY KEY, value TEXT DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS playnow_state (
+            bid TEXT PRIMARY KEY,
+            seen_at REAL DEFAULT 0,
+            mark INTEGER DEFAULT 0,
+            mark_at REAL DEFAULT 0,
+            play_pos REAL DEFAULT 0,
+            title TEXT DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS zip_state (
+            zid TEXT PRIMARY KEY,
+            seen_at REAL DEFAULT 0,
+            mark INTEGER DEFAULT 0,
+            mark_at REAL DEFAULT 0,
+            play_pos REAL DEFAULT 0,
+            title TEXT DEFAULT ''
         );
         """)
         tables = {r[0] for r in conn.execute(
@@ -653,63 +672,73 @@ class AlistClient:
         return "created"
 
     # -- files --------------------------------------------------------
-    def fs_get(self, path):
-        return self.api("POST", "/api/fs/get", {"path": path}) or {}
+    def _rel(self, path):
+        return (path or "").strip().lstrip("/")
 
-    def fs_list(self, path):
-        data = self.api("POST", "/api/fs/list",
-                        {"path": path, "page": 1, "per_page": 0,
-                         "refresh": True}) or {}
-        return data.get("content") or []
+    def fs_list(self, path, timeout=30):
+        data = self.api("POST", "/api/onedrive/list",
+                        {"path": self._rel(path)}, timeout=timeout) or {}
+        out = []
+        for f in data.get("files") or []:
+            name = f.get("name") or ""
+            out.append({"name": name.rstrip("/"), "size": f.get("size", 0),
+                        "is_dir": bool(f.get("is_dir")) or name.endswith("/"),
+                        "modified": str(f.get("mtime") or "")})
+        return out
+
+    def fs_get(self, path):
+        rel = self._rel(path)
+        parent, _, name = rel.rpartition("/")
+        for item in self.fs_list(parent):
+            if item.get("name") == name and not item.get("is_dir"):
+                return {"size": item.get("size", 0),
+                        "modified": item.get("modified", "")}
+        raise AlistError("object not found")
 
     def fs_mkdir(self, path):
-        return self.api("POST", "/api/fs/mkdir", {"path": path})
+        return {}
 
     def fs_remove(self, dir_path, names):
-        return self.api("POST", "/api/fs/remove",
-                        {"dir": dir_path, "names": names})
+        for n in names:
+            rel = (self._rel(dir_path).rstrip("/") + "/" + n).lstrip("/")
+            self.api("POST", "/api/onedrive/remove", {"name": rel})
+        return {}
 
     def fs_move(self, src_dir, dst_dir, names):
-        return self.api("POST", "/api/fs/move",
-                        {"src_dir": src_dir, "dst_dir": dst_dir,
-                         "names": names})
+        for n in names:
+            src = (self._rel(src_dir).rstrip("/") + "/" + n).lstrip("/")
+            dst = (self._rel(dst_dir).rstrip("/") + "/" + n).lstrip("/")
+            self.api("POST", "/api/onedrive/move", {"src": src, "dst": dst})
+        return {}
 
     def upload_file(self, local_path, remote_path):
-        """Stream a local file to AList (PUT /api/fs/put)."""
         token = self.login()
         size = os.path.getsize(local_path)
         parsed = urllib.parse.urlparse(self.base())
         conn = http.client.HTTPConnection(parsed.hostname, parsed.port,
                                           timeout=600)
         try:
-            conn.putrequest("PUT", "/api/fs/put")
+            conn.putrequest("PUT", "/api/onedrive/put")
             conn.putheader("Authorization", token)
-            conn.putheader("File-Path", urllib.parse.quote(remote_path))
-            conn.putheader("As-Task", "false")
+            conn.putheader("File-Path", urllib.parse.quote(self._rel(remote_path), safe="/"))
             conn.putheader("Content-Type", "application/octet-stream")
             conn.putheader("Content-Length", str(size))
             conn.endheaders()
             with open(local_path, "rb") as fh:
                 while True:
-                    block = fh.read(1024 * 1024)
-                    if not block:
+                    chunk = fh.read(1024 * 1024)
+                    if not chunk:
                         break
-                    conn.send(block)
+                    conn.send(chunk)
             resp = conn.getresponse()
             body = resp.read().decode("utf-8", "replace")
-            out = json.loads(body) if body else {}
-            if out.get("code") not in (200, 0, None):
-                raise AlistError("上传失败：%s"
-                                 % (out.get("message") or resp.status))
-            return out.get("data")
+            if resp.status != 200:
+                raise AlistError("OD put HTTP %s" % resp.status)
+            out = json.loads(body)
+            if out.get("code") != 200:
+                raise AlistError("OD put failed")
         finally:
             conn.close()
-
-
-ALIST = AlistClient()
-
-
-# ------------------------------------------------------------- media
 
 def _sha256_file(path):
     h = hashlib.sha256()
@@ -866,6 +895,38 @@ def _make_cover_thumb(path, hash_):
 NOVEL_TEXT_DIR = os.path.join(RUNTIME_DIR, "novel_text")
 os.makedirs(NOVEL_TEXT_DIR, exist_ok=True)
 
+# Runtime cache TTL (user ruling 2026-12-08): .runtime is scratch only.
+# Files older than 3 days are deleted automatically; anything still
+# needed is re-created on demand (re-extracted from the zip).
+RUNTIME_CACHE_TTL_SECONDS = 3 * 24 * 3600
+_last_runtime_prune = 0.0
+
+def _prune_runtime_cache():
+    """Delete .runtime cache files older than the TTL.
+
+    Covers the video cache, the staging area and the decoded novel
+    texts. Hourly guard: at most one sweep per hour per worker.
+    """
+    global _last_runtime_prune
+    now = time.time()
+    if now - _last_runtime_prune < 3600:
+        return
+    _last_runtime_prune = now
+    cutoff = now - RUNTIME_CACHE_TTL_SECONDS
+    for d in (CACHE_DIR, STAGING_DIR, NOVEL_TEXT_DIR):
+        try:
+            names = os.listdir(d)
+        except OSError:
+            continue
+        for name in names:
+            p = os.path.join(d, name)
+            try:
+                if os.path.isfile(p) and os.path.getmtime(p) < cutoff:
+                    os.unlink(p)
+            except OSError:
+                pass
+
+
 _MONTH_RE = re.compile(r"\d{4}-\d{2}")
 
 
@@ -908,14 +969,14 @@ def _ai_cfg_if_active():
 # resort an AI model can judge the lengths of titles no rule
 # can delimit (see _ai_delimit_batch).
 
-_CH_NUM = "0-9零〇一二三四五六七八九十百千万两"
-_HEAD_RE = re.compile(r"第([" + _CH_NUM + r"]+)[章节回卷]")
+_CH_NUM = "0-9零〇一二三四五六七八九十百千万两壹贰叁肆伍陆柒捌玖拾佰仟"
+_HEAD_RE = re.compile(r"第([" + _CH_NUM + r"]+)[章节回卷部集篇话幕季]")
 _LINE_TITLE_RE = re.compile(
-    r"^\s*(第[" + _CH_NUM + r"]+[章节回卷]"
-    r"|序章|楔子|引子|后记|尾声|番外[^\s]{0,6})")
+    r"^\s*(第[" + _CH_NUM + r"]+[章节回卷部集篇话幕]"
+    r"|序章|序言|前言|楔子|引子|引言|后记|尾声|终章|大结局|外传|番外[^\s]{0,6})")
 _SEP_RUN_RE = re.compile(r"(?:[*※◇◆][ \t]*){3,}")
 _SYMBOL_LINE_RE = re.compile(r"^[*※◇◆\-—–=~_#·•… ]+$")
-_SPECIAL_RE = re.compile(r"(序章|楔子|引子|后记|尾声|番外)")
+_SPECIAL_RE = re.compile(r"(序章|序言|前言|楔子|引子|引言|后记|尾声|终章|大结局|外传|番外)")
 _TITLE_WINDOW = 60
 _TITLE_MAX_AFTER = 20
 _TITLE_FALLBACK = 20
@@ -930,7 +991,7 @@ _MECH_SPAN = 9000
 # decoration, not title chars. They never count toward a
 # title length (pure-char semantics), and purification drops
 # them from the stored title altogether.
-_LEAD_PUNCT = "\u3001\uff0c\uff0e\uff1a\uff1b\u300c\u300d\u300e\u300f\u30fb\u2026 ,.:;\t"
+_LEAD_PUNCT = "\u3001\uff0c\uff0e\uff1a\uff1b\u300c\u300d\u300e\u300f\u30fb\u2026 ,.:;\t "
 _AI_WINDOW = 24
 # Head recovery for bare anchors: a separator chapter whose
 # own head the strict head pattern rejected (a corrupted
@@ -952,8 +1013,11 @@ for _fw_i in range(0x21, 0x7F):
 _FW_TABLE = str.maketrans(_FW_TABLE)
 
 _CN_DIGITS = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3,
-              "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
-_CN_UNITS = {"十": 10, "百": 100, "千": 1000, "万": 10000}
+              "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
+              "壹": 1, "贰": 2, "叁": 3, "肆": 4, "伍": 5, "陆": 6,
+              "柒": 7, "捌": 8, "玖": 9}
+_CN_UNITS = {"十": 10, "百": 100, "千": 1000, "万": 10000,
+             "拾": 10, "佰": 100, "仟": 1000}
 
 
 def _cn2num(s):
@@ -1190,10 +1254,38 @@ def _first_fragment(text, start):
     return "".join(out)
 
 
+def _forced_title(text, norm, start, idx):
+    """Forced chapter title for markerless books: the opening
+    sentence at the split position, cut at the first sentence
+    symbol (at a separator symbol when it runs long) and
+    capped at 16 pure chars, behind a 第N章 head."""
+    n = len(text)
+    k = start
+    skipped = 0
+    while k < n and skipped < 200 and not _is_pure_char(norm[k]):
+        k += 1
+        skipped += 1
+    end = min(n, k + 300)
+    for q in range(k, end):
+        if norm[q] in _TITLE_SENT_SYMS or norm[q] == "\n":
+            end = q
+            break
+    if _pure_len(norm[k:end]) > 16:
+        for q in range(k, end):
+            if _pure_len(norm[k:q]) >= 8 and norm[q] in _TITLE_SEP_SYMS:
+                end = q
+                break
+    end = _pure_take_end(norm, k, 16, end)
+    body = _purify_title(text[k:end])
+    return "第%d章%s" % (idx, body)
+
+
 def _split_mechanical(text):
-    """Fallback: cut a long markerless book every ~9000 chars at
-    the nearest paragraph / sentence boundary."""
+    """Forced chapters for a long markerless book: cut every
+    ~9000 chars at the nearest paragraph / sentence boundary
+    and title each chapter with its opening sentence."""
     chapters = []
+    norm = _normalize_detect(text)
     n = len(text)
     start = 0
     idx = 1
@@ -1214,7 +1306,7 @@ def _split_mechanical(text):
                 break
         if cut < 0:
             cut = target
-        chapters.append({"t": "分段 %d" % idx, "o": start})
+        chapters.append({"t": _forced_title(text, norm, start, idx), "o": start})
         idx += 1
         start = cut
         while start < n and text[start] in "\r\n":
@@ -1222,8 +1314,213 @@ def _split_mechanical(text):
         if start >= n:
             break
     if start < n and (not chapters or chapters[-1]["o"] != start):
-        chapters.append({"t": "分段 %d" % idx, "o": start})
+        chapters.append({"t": _forced_title(text, norm, start, idx), "o": start})
     return chapters or [{"t": "正文", "o": 0}]
+
+
+
+
+_TITLE_SENT_SYMS = "。！？；!?;"
+_TITLE_SEP_SYMS = "，,、：:—–·…|/\\()（）【】《》<>“”‘’\"\' \t\u00a0"
+
+
+def _split_keyword_rescue(text):
+    """Last-resort chapter extraction for books the smart
+    splitter could not anchor: line-initial chapter heads
+    (第…章 and friends, specials included) become chapters;
+    the title after the head is cut at the first sentence
+    symbol, at a separator symbol when the remainder runs
+    long, and capped at 30 pure chars. Anchors closer than
+    _MERGE_MIN chars to the previous one are dropped, which
+    also collapses table-of-contents listings."""
+    norm = _normalize_detect(text)
+    n = len(text)
+    chapters = []
+    last_o = -_MERGE_MIN
+    pos = 0
+    for line in text.splitlines(keepends=True):
+        lend = pos + len(line)
+        j = pos
+        skipped = 0
+        while j < lend and skipped <= 8 and not _is_pure_char(norm[j]):
+            j += 1
+            skipped += 1
+        if norm[j:j + 2] == "正文":
+            j += 2
+            while j < lend and not _is_pure_char(norm[j]):
+                j += 1
+        if j < lend:
+            hd = _match_head(norm, j)
+            if hd and pos - last_o >= _MERGE_MIN:
+                he = hd[0]
+                keyword = _purify_title(text[j:he])
+                k = he
+                while k < lend and norm[k] in _LEAD_PUNCT:
+                    k += 1
+                end = lend
+                for q in range(k, lend):
+                    if norm[q] in _TITLE_SENT_SYMS:
+                        end = q
+                        break
+                if _pure_len(norm[k:end]) > 12:
+                    for q in range(k, end):
+                        if norm[q] in _TITLE_SEP_SYMS:
+                            end = q
+                            break
+                end = _pure_take_end(norm, k, 16, end)
+                rest = _purify_title(text[k:end])
+                chapters.append({"t": (keyword + rest)[:36], "o": pos})
+                last_o = pos
+        pos = lend
+    if len(chapters) < 3:
+        glued = _split_glued_heads(text, norm)
+        if glued:
+            return glued
+        return None
+    if chapters[0]["o"] > 0:
+        chapters.insert(0, {"t": "正文", "o": 0})
+    return chapters
+
+
+def _rescue_title(text, norm, hs, he, bound, keyword=None):
+    if keyword is None:
+        keyword = _purify_title(text[hs:he])
+    k = he
+    while k < bound and norm[k] in _LEAD_PUNCT:
+        k += 1
+    end = bound
+    for q in range(k, bound):
+        if norm[q] in _TITLE_SENT_SYMS:
+            end = q
+            break
+    if _pure_len(norm[k:end]) > 12:
+        for q in range(k, end):
+            if norm[q] in _TITLE_SEP_SYMS:
+                end = q
+                break
+    end = _pure_take_end(norm, k, 16, end)
+    return (keyword + _purify_title(text[k:end]))[:36]
+
+
+def _split_glued_heads(text, norm):
+    """Heads glued mid-line behind symbols or metadata runs
+    (…【书名】第六章…, 字数：7167第八章…): accept only a
+    strictly increasing chapter-number sequence of at
+    least three, spaced by _MERGE_MIN, so body mentions
+    of chapter numbers cannot fabricate chapters."""
+    cands = []
+    for m in re.finditer(r"[（(]([0-9]{1,4}|[" + _CH_NUM + r"]{1,4})[）)]", norm):
+        hs = m.start()
+        if hs == 0:
+            continue
+        prev = norm[hs - 1]
+        if _is_pure_char(prev) and not prev.isdigit():
+            continue
+        num = _cn2num(m.group(1))
+        if num is None:
+            continue
+        lend = norm.find("\n", hs)
+        if lend < 0:
+            lend = len(norm)
+        cands.append((hs, m.end(), num, lend, "第" + m.group(1) + "章"))
+    for m in _HEAD_RE.finditer(norm):
+        hs = m.start()
+        if hs == 0:
+            continue
+        prev = norm[hs - 1]
+        if _is_pure_char(prev) and not prev.isdigit():
+            if not (prev == "日" and hs >= 2 and norm[hs - 2].isdigit()):
+                continue
+        num = _cn2num(m.group(1))
+        if num is None:
+            continue
+        lend = norm.find("\n", hs)
+        if lend < 0:
+            lend = len(norm)
+        cands.append((hs, m.end(), num, lend, None))
+    pos = 0
+    for line in text.splitlines(keepends=True):
+        lend = pos + len(line)
+        raw = norm[pos:lend].rstrip("\r\n")
+        stripped = raw.strip()
+        base = pos + (len(raw) - len(raw.lstrip()))
+        if stripped.startswith("正文"):
+            base += 2
+            while base < lend and norm[base] in " 	 ":
+                base += 1
+        seg = norm[base:lend]
+        mm = re.match(r"【([0-9]{1,4})】", seg)
+        if mm is None and _pure_len(seg) <= 34:
+            mm = re.match(r"([0-9]{1,4})[ \t\u00a0]+\S", seg)
+        if mm is None and _pure_len(seg) <= 34:
+            mm = re.match(r"([" + _CH_NUM + r"]{1,3})[ \t\u00a0]+\S", seg)
+        if mm is not None:
+            num = _cn2num(mm.group(1))
+            if num is not None:
+                cands.append((base, base + mm.end(), num, lend,
+                              "第" + mm.group(1) + "章"))
+        pos = lend
+    cands.sort()
+    chapters = []
+    last_o = -_MERGE_MIN
+    last_num = 0
+    for hs, he, num, lend, kw in cands:
+        if num <= last_num or hs - last_o < _MERGE_MIN:
+            continue
+        chapters.append({"t": _rescue_title(text, norm, hs, he, lend, kw),
+                         "o": hs})
+        last_o = hs
+        last_num = num
+    if len(chapters) < 3:
+        return None
+    if chapters[0]["o"] > 0:
+        chapters.insert(0, {"t": "正文", "o": 0})
+    return chapters
+
+
+def _txt_junk_ratio(text):
+    if not text:
+        return 0.0
+    junk = 0
+    for ch in text:
+        if ch == "�" or (unicodedata.category(ch) == "Cc"
+                          and ch not in "\t\r\n"):
+            junk += 1
+    return junk / len(text)
+
+
+def _repair_mojibake(text):
+    """Repair a mixed-encoding book: UTF-8 headings over a
+    GBK body whose bytes partly survived as valid UTF-8
+    two-byte sequences (Cyrillic/Armenian-looking chars)
+    and partly as U+FFFD. Per line, map the surviving
+    two-byte chars back to their original GBK bytes and
+    decode as GB18030; keep the line only when it gains
+    CJK characters. Bytes already replaced by U+FFFD in
+    the source stay lost and show as ?."""
+    def _cjk(s):
+        return sum(1 for c in s if "\u4e00" <= c <= "\u9fff")
+    out = []
+    for line in text.splitlines(keepends=True):
+        weird = sum(1 for c in line
+                    if c == "\ufffd" or "\u0400" <= c <= "\u07ff")
+        if not weird:
+            out.append(line)
+            continue
+        buf = bytearray()
+        for c in line:
+            o = ord(c)
+            if o < 128:
+                buf.append(o)
+            elif o == 0xFFFD:
+                buf.append(0x3F)
+            elif o < 0x800:
+                buf.extend(c.encode("utf-8"))
+            else:
+                buf.extend(c.encode("gb18030", "replace"))
+        fixed = bytes(buf).decode("gb18030", "replace")
+        out.append(fixed if _cjk(fixed) > _cjk(line) else line)
+    return "".join(out)
 
 
 def _decode_txt(raw):
@@ -1235,7 +1532,18 @@ def _decode_txt(raw):
     if raw.startswith(b"\xef\xbb\xbf"):
         return raw.decode("utf-8-sig", "replace"), "utf-8"
     try:
-        return raw.decode("utf-8"), "utf-8"
+        text = raw.decode("utf-8")
+        if _txt_junk_ratio(text) > 0.001:
+            try:
+                alt = raw.decode("gb18030")
+                if _txt_junk_ratio(alt) < _txt_junk_ratio(text):
+                    return alt, "gb18030"
+            except UnicodeDecodeError:
+                pass
+            fixed = _repair_mojibake(text)
+            if _txt_junk_ratio(fixed) < _txt_junk_ratio(text):
+                return fixed, "gb18030"
+        return text, "utf-8"
     except UnicodeDecodeError:
         pass
     try:
@@ -1748,6 +2056,11 @@ def _split_chapters_full(text, fixed_n=0, ai_cfg=None,
     # Mechanical fallback: smart splitting found almost nothing
     # in a long book.
     if len(anchors) < 3 and n > _MECH_MIN_CHARS:
+        rescue = _split_keyword_rescue(text)
+        if rescue:
+            stats["rescue"] = len(rescue)
+            stats["chapters"] = len(rescue)
+            return rescue, stats, debug
         chs = _split_mechanical(text)
         chs = [{"t": _purify_title(c["t"]), "o": c["o"]}
                for c in chs]
@@ -2229,6 +2542,7 @@ def _persist_novel_split(hash_, text, enc, chapters, stats,
     count lives in split_stats."""
     for c in chapters:
         c.pop("pend", None)
+        c["t"] = _purify_title(c.get("t") or "")[:36]
     # AI split marker: when this split settled at least
     # one title via AI, the first chapter's stored title
     # carries a trailing full-width "（AI）" mark, so every
@@ -2439,6 +2753,7 @@ def _novel_text(file_row):
     """Decoded full text of a novel: normalized cache first,
     else decode the original bytes (staging copy, server cache
     copy, or a loopback pull of the archived object)."""
+    _prune_runtime_cache()
     cache = os.path.join(NOVEL_TEXT_DIR, file_row["hash"] + ".txt")
     if os.path.exists(cache):
         return _read_text_file(cache)
@@ -2476,7 +2791,7 @@ def _novel_text(file_row):
 # ext_token; the admin page shows the full import URL because it
 # sits behind the panel gate.
 
-EXT_BASE = "https://debi.su7.dpdns.org/vidlib-api"
+EXT_BASE = "https://shoc4.zin7.de/vidlib-api"
 
 
 def _ext_token():
@@ -2496,6 +2811,21 @@ def _ext_import_url():
 def _ext_check(params):
     given = params.get("t") or ""
     return bool(given) and secrets.compare_digest(given, _ext_token())
+
+
+def _upload_token():
+    tok = _cred("upload_token")
+    if not tok:
+        creds = _load_creds()
+        tok = secrets.token_urlsafe(24)
+        creds["upload_token"] = tok
+        _save_creds(creds)
+    return tok
+
+
+def _upload_check(environ, params):
+    given = params.get("t") or environ.get("HTTP_X_UPLOAD_TOKEN") or ""
+    return bool(given) and secrets.compare_digest(given, _upload_token())
 
 
 def _ext_words(chars):
@@ -2523,68 +2853,89 @@ def _ext_book_row(r, tok):
     }
 
 
+
+def _ext_intro(zid, fallback):
+    rec = _json_map("novel_tags.json").get(zid) or {}
+    summary = (rec.get("summary") or "").strip()
+    if not summary:
+        return fallback
+    bits = [summary]
+    tags = [t for t in (rec.get("tags") or []) if t]
+    if tags:
+        bits.append("标签：" + "、".join(tags[:6]))
+    return "\n".join(bits)
+
+
+def _ext_kind(zid):
+    rec = _json_map("novel_tags.json").get(zid) or {}
+    return ",".join([t for t in (rec.get("tags") or []) if t][:6])
+
+
 def _ext_search(params):
     key = (params.get("key") or "").strip()
     tok = _ext_token()
-    where = ["f.kind = 'novel'"]
-    args = []
-    if key:
-        where.append("(e.title LIKE ? OR e.tags LIKE ?)")
-        like = "%" + key + "%"
-        args += [like, like]
-    with _db() as conn:
-        rows = conn.execute(
-            "SELECT e.id AS e_id, e.title AS e_title, "
-            "m.char_count AS chars, m.chapters AS chaps "
-            "FROM entries e JOIN files f ON f.hash = e.hash "
-            "LEFT JOIN novel_meta m ON m.hash = e.hash WHERE "
-            + " AND ".join(where)
-            + " ORDER BY e.id DESC LIMIT 50", args).fetchall()
-    return {"books": [_ext_book_row(r, tok) for r in rows]}
+    books = []
+    for it in _novel_catalog():
+        if it["zid"] in _novel_deleted():
+            continue
+        if key and key not in it["title"] and key not in (it.get("author") or ""):
+            continue
+        words = _ext_words(it.get("chars"))
+        books.append({
+            "id": it["zid"], "title": it["title"],
+            "author": it.get("author") or "",
+            "intro": _ext_intro(it["zid"], "%d \u7ae0 \u00b7 %s" % (it.get("nch") or 0, words)),
+            "kind": _ext_kind(it["zid"]),
+            "chapters": it.get("nch") or 0, "words": words,
+            "lastChapter": "",
+            "tocUrl": "%s/ext/toc?id=%s&t=%s" % (EXT_BASE, it["zid"], tok),
+        })
+        if len(books) >= 50:
+            break
+    return {"books": books}
 
 
 def _ext_toc(params):
-    entry = get_entry(params.get("id") or "")
-    if entry is None or entry["f_kind"] != "novel":
+    zid = params.get("id") or ""
+    if zid in _novel_deleted():
         return None
-    # Pulling the table of contents counts as reading the
-    # book: a pending mark starts the deferred AI pass in
-    # the background; this response still serves the
-    # current titles.
-    _maybe_ai_trigger(entry["hash"])
+    try:
+        info = _novel_zip_info(zid)
+    except Exception:
+        return None
     tok = _ext_token()
-    meta = _novel_meta(entry["hash"]) or {}
-    spans = _novel_chapter_spans(meta)
-    words = _ext_words(meta.get("char_count"))
+    spans = info["chapters"]
+    words = _ext_words(info.get("char_count"))
     return {
-        "title": entry["title"] or "",
-        "author": "",
-        "intro": "%d \u7ae0 \u00b7 %s" % (len(spans), words),
+        "title": info["title"],
+        "author": (_novel_titles().get(zid) or {}).get("author") or "",
+        "intro": _ext_intro(zid, "%d \u7ae0 \u00b7 %s" % (len(spans), words)),
+        "kind": _ext_kind(zid),
         "words": words,
-        "tocUrl": "%s/ext/toc?id=%d&t=%s" % (EXT_BASE, entry["id"], tok),
+        "tocUrl": "%s/ext/toc?id=%s&t=%s" % (EXT_BASE, zid, tok),
         "chapters": [
             {"title": c["t"],
-             "url": "%s/ext/chapter?id=%d&idx=%d&t=%s"
-                    % (EXT_BASE, entry["id"], i, tok)}
+             "url": "%s/ext/chapter?id=%s&idx=%d&t=%s"
+                    % (EXT_BASE, zid, i, tok)}
             for i, c in enumerate(spans)],
     }
 
 
 def _ext_chapter(params):
-    entry = get_entry(params.get("id") or "")
-    if entry is None or entry["f_kind"] != "novel":
+    zid = params.get("id") or ""
+    if zid in _novel_deleted():
         return None
-    meta = _novel_meta(entry["hash"]) or {}
-    spans = _novel_chapter_spans(meta)
     try:
         idx = int(params.get("idx") or "0")
     except Exception:
         idx = 0
-    if not spans or idx < 0 or idx >= len(spans):
+    try:
+        got = _novel_chapter_slice(zid, idx)
+    except Exception:
         return None
-    text = _novel_text(get_file(entry["hash"]))
-    ch = spans[idx]
-    return {"title": ch["t"], "content": text[ch["o"]:ch["e"]]}
+    if got is None:
+        return None
+    return {"title": got[0], "content": got[1]}
 
 
 def _ext_source():
@@ -2605,6 +2956,7 @@ def _ext_source():
             "name": "$.title",
             "author": "$.author",
             "intro": "$.intro",
+            "kind": "$.kind",
             "lastChapter": "$.lastChapter",
             "wordCount": "$.words",
             "bookUrl": "$.tocUrl",
@@ -2613,6 +2965,7 @@ def _ext_source():
             "name": "$.title",
             "author": "$.author",
             "intro": "$.intro",
+            "kind": "$.kind",
             "wordCount": "$.words",
             "tocUrl": "$.tocUrl",
         },
@@ -3567,6 +3920,471 @@ def _sync_mark_files():
         pass
 
 
+# ------------------------------------------------- playnow (B2) feed
+# The B2 playnow bucket is a second video source for the feed.
+# Its videos are NEVER ingested into entries/files; state lives
+# in playnow_state keyed by the 12-hex B2 catalog id.
+
+_PN_CACHE_TTL = 300
+_pn_cache = {"items": None, "at": 0}
+_pn_last_upload_fire = 0.0
+
+
+def _is_pn_id(v):
+    return isinstance(v, str) and v.startswith("pn:") and len(v) > 3
+
+
+
+# ---- playnow B2 backend (merged from b2test 2026-12-01; no loopback service) ----
+import base64 as _pnb_base64
+import struct as _pnb_struct
+import zlib as _pnb_zlib
+from collections import OrderedDict as _pnb_OrderedDict
+_PNB_BUCKET = "playnow"
+_PNB_BUCKET_ID = "5ee54c59ca1002dda5270410"
+_PNB_CF_HOST = "b2cdn.zin7.de"
+_PNB_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+_PNB_CRED_PATH = os.path.join(DATA_DIR, "b2_credentials.json")
+_PNB_ZIPMETA_DIR = os.path.join(DATA_DIR, "pn_zipmeta")
+_PNB_CATALOG_PATH = os.path.join(DATA_DIR, "pn_catalog.json")
+_PNB_CATALOG_TTL_S = 300
+_PNB_ZIP_CACHE_MB = 64
+_pnb_zip_cache = _pnb_OrderedDict()
+_pnb_zip_cache_bytes = {"n": 0}
+_pnb_catalog_mem = {"items": None, "hash": None, "built_at": 0}
+_pnb_auth = {"api_url": None, "auth_token": None, "download_url": None, "expires": 0}
+def _pnb_load_creds():
+    with open(_PNB_CRED_PATH) as f:
+        return json.load(f)
+
+def _pnb_authorize():
+    """b2_authorize_account; cache token (valid ~24h)."""
+    if _pnb_auth["auth_token"] and time.time() < _pnb_auth["expires"] - 300:
+        return _pnb_auth
+    creds = _pnb_load_creds()
+    basic = _pnb_base64.b64encode(
+        f"{creds['key_id']}:{creds['application_key']}".encode()
+    ).decode()
+    req = urllib.request.Request(
+        "https://api.backblazeb2.com/b2api/v2/b2_authorize_account",
+        headers={"Authorization": f"Basic {basic}"},
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        data = json.load(resp)
+    _pnb_auth.update(
+        api_url=data["apiUrl"],
+        auth_token=data["authorizationToken"],
+        download_url=data["downloadUrl"],
+        expires=time.time() + 23 * 3600,
+    )
+    return _pnb_auth
+
+def _pnb_download_auth_token(file_name, bucket_id=None, valid_seconds=7 * 24 * 3600):
+    """b2_get_download_authorization for one file (private bucket)."""
+    auth = _pnb_authorize()
+    creds = _pnb_load_creds()
+    body = json.dumps(
+        {
+            "bucketId": bucket_id or creds["bucket_id"],
+            "fileNamePrefix": file_name,
+            "validDurationInSeconds": valid_seconds,
+        }
+    ).encode()
+    req = urllib.request.Request(
+        f"{auth['api_url']}/b2api/v2/b2_get_download_authorization",
+        data=body,
+        headers={
+            "Authorization": auth["auth_token"],
+            "Content-Type": "application/json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.load(resp)["authorizationToken"]
+
+def _pnb_cf_download_url(file_name, bucket, bucket_id):
+    """CF-proxied B2 download URL (B2 egress free via Bandwidth Alliance)."""
+    import urllib.parse
+
+    token = _pnb_download_auth_token(file_name, bucket_id=bucket_id)
+    enc = urllib.parse.quote(file_name, safe="/")
+    return f"https://{_PNB_CF_HOST}/file/{bucket}/{enc}?Authorization={token}"
+
+def _pnb_play_download_url(file_name):
+    """Native B2 download URL for the video-playback bucket."""
+    import urllib.parse
+
+    auth = _pnb_authorize()
+    token = _pnb_download_auth_token(file_name, bucket_id=_PNB_BUCKET_ID)
+    base = auth["download_url"].rstrip("/")
+    enc = urllib.parse.quote(file_name, safe="/")
+    return f"{base}/file/{_PNB_BUCKET}/{enc}?Authorization={token}"
+
+def _pnb_play_cf_url(file_name):
+    """CF-proxied download URL for the video-playback bucket."""
+    return _pnb_cf_download_url(file_name, _PNB_BUCKET, _PNB_BUCKET_ID)
+
+def _pnb_fetch_range(url, start, end):
+    """Fetch bytes [start, end) from a URL (Range request)."""
+    headers = {
+        "User-Agent": _PNB_UA,
+        "Accept": "*/*",
+        "Accept-Encoding": "identity",
+        "Range": f"bytes={start}-{end - 1}",
+    }
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        return resp.read()
+
+def _pnb_parse_eocd(tail, zip_size):
+    """Find + parse the End of Central Directory record in the tail bytes."""
+    sig = b"PK\x05\x06"
+    idx = tail.rfind(sig)
+    while idx >= 0:
+        if idx + 22 <= len(tail):
+            (disk, cd_disk, n_disk, n_total, cd_size, cd_off, c_len) = _pnb_struct.unpack(
+                "<HHHHIIH", tail[idx + 4 : idx + 22]
+            )
+            # the EOCD must end exactly at the end of the file
+            if idx + 22 + c_len == len(tail):
+                return {"count": n_total, "cd_size": cd_size, "cd_off": cd_off}
+        idx = tail.rfind(sig, 0, idx)
+    raise ValueError("EOCD not found")
+
+def _pnb_decode_zip_name(raw, flags):
+    """Decode a ZIP filename. Flag bit 11 set -> UTF-8. Otherwise the name
+    is in the creator's local encoding (GBK for Chinese Windows tools);
+    try UTF-8 first (some tools write UTF-8 without the flag), then GBK,
+    then CP437 (the spec default), then UTF-8 with replacement."""
+    if flags & 0x800:
+        return raw.decode("utf-8", "replace")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    try:
+        return raw.decode("gbk")
+    except UnicodeDecodeError:
+        pass
+    try:
+        return raw.decode("cp437")
+    except UnicodeDecodeError:
+        return raw.decode("utf-8", "replace")
+
+def _pnb_parse_central_dir(data):
+    """Parse central-directory bytes -> list of entries (dicts)."""
+    entries = []
+    off = 0
+    while off + 46 <= len(data):
+        if data[off : off + 4] != b"PK\x01\x02":
+            break
+        (ver_made, ver_need, flags, method, mtime, mdate, crc, comp, uncomp,
+         n_len, x_len, c_len, disk, iattr, eattr, lh_off) = _pnb_struct.unpack(
+            "<HHHHHHIIIHHHHHII", data[off + 4 : off + 46]
+        )
+        raw = data[off + 46 : off + 46 + n_len]
+        name = _pnb_decode_zip_name(raw, flags)
+        entries.append({
+            "name": name, "method": method, "comp": comp, "uncomp": uncomp,
+            "lh_off": lh_off, "crc": crc,
+        })
+        off += 46 + n_len + x_len + c_len
+    return entries
+
+def _pnb_zip_metadata(zip_path, zip_size):
+    """Per-ZIP metadata (cached on disk). Only reads the ZIP when new/changed."""
+    os.makedirs(_PNB_ZIPMETA_DIR, exist_ok=True)
+    meta_path = _pnb_zip_meta_path(zip_path)
+    try:
+        with open(meta_path, encoding="utf-8") as f:
+            meta = json.load(f)
+        if meta.get("zip") == zip_path and (zip_size == 0 or meta.get("zip_size") == zip_size):
+            return meta
+    except (OSError, ValueError):
+        pass
+    # Build it once: EOCD -> central directory -> local headers (data offsets).
+    url = _pnb_cf_download_url(zip_path, _PNB_BUCKET, _PNB_BUCKET_ID)
+    tail_len = min(65557, zip_size)
+    tail = _pnb_fetch_range(url, zip_size - tail_len, zip_size)
+    eocd = _pnb_parse_eocd(tail, zip_size)
+    cd = _pnb_fetch_range(url, eocd["cd_off"], eocd["cd_off"] + eocd["cd_size"])
+    entries = _pnb_parse_central_dir(cd)
+    videos = []
+    for e in entries:
+        if not e["name"].lower().endswith(".mp4"):
+            continue
+        # local header: 30 fixed bytes, then name + extra; data follows.
+        lh = _pnb_fetch_range(url, e["lh_off"], e["lh_off"] + 64)
+        if lh[:4] != b"PK\x03\x04":
+            continue
+        n_len, x_len = _pnb_struct.unpack("<HH", lh[26:30])
+        data_off = e["lh_off"] + 30 + n_len + x_len
+        videos.append({
+            "name": e["name"], "method": e["method"], "comp": e["comp"],
+            "uncomp": e["uncomp"], "offset": data_off, "crc": e["crc"],
+        })
+    videos.sort(key=lambda v: v["name"])
+    meta = {"zip": zip_path, "zip_size": zip_size, "files": videos}
+    tmp = meta_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False)
+    os.replace(tmp, meta_path)
+    return meta
+
+def _pnb_zip_meta_path(zip_path):
+    h = hashlib.sha256(zip_path.encode("utf-8")).hexdigest()[:16]
+    return os.path.join(_PNB_ZIPMETA_DIR, h + ".json")
+
+def _pnb_list_files():
+    """List files in the playnow bucket via the B2 API (name + size)."""
+    auth = _pnb_authorize()
+    out = []
+    start = None
+    while True:
+        body = {"bucketId": _PNB_BUCKET_ID, "maxFileCount": 1000}
+        if start:
+            body["startFileName"] = start
+        req = urllib.request.Request(
+            f"{auth['api_url']}/b2api/v2/b2_list_file_names",
+            data=json.dumps(body).encode(),
+            headers={"Authorization": auth["auth_token"], "Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            d = json.load(resp)
+        for f in d.get("files", []):
+            out.append({"name": f["fileName"], "size": f["contentLength"]})
+        start = d.get("nextFileName")
+        if not start:
+            break
+    return out
+
+def _pnb_catalog_id(key):
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+
+def _pnb_build_catalog(listing):
+    """Build the unified video catalog from a bucket listing."""
+    items = []
+    loose = [f for f in listing if f["name"].lower().endswith(".mp4")]
+    zips = [f for f in listing if f["name"].lower().endswith(".zip")]
+    for f in sorted(loose, key=lambda x: x["name"]):
+        items.append({
+            "id": _pnb_catalog_id("file:" + f["name"]),
+            "file": f["name"], "zip": None, "inner": None,
+            "size": f["size"], "src": "file",
+        })
+    for z in sorted(zips, key=lambda x: x["name"]):
+        try:
+            meta = _pnb_zip_metadata(z["name"], z["size"])
+        except Exception:  # noqa: BLE001 - a bad ZIP just contributes nothing
+            continue
+        for v in meta["files"]:
+            items.append({
+                "id": _pnb_catalog_id("zip:" + z["name"] + "|" + v["name"]),
+                "file": v["name"], "zip": z["name"], "inner": v["name"],
+                "size": v["uncomp"], "src": "zip", "zip_size": z["size"],
+            })
+    return items
+
+def _pnb_get_catalog(force=False):
+    """Catalog (cached in memory 5 min; rebuilt only when the listing changes)."""
+    now = time.time()
+    if (not force and _pnb_catalog_mem["items"] is not None
+            and now - _pnb_catalog_mem["built_at"] < _PNB_CATALOG_TTL_S):
+        return _pnb_catalog_mem["items"]
+    listing = _pnb_list_files()
+    listing_hash = hashlib.sha256(
+        json.dumps(sorted((f["name"], f["size"]) for f in listing)).encode()
+    ).hexdigest()
+    if not force and _pnb_catalog_mem["items"] is not None and _pnb_catalog_mem["hash"] == listing_hash:
+        _pnb_catalog_mem["built_at"] = now
+        return _pnb_catalog_mem["items"]
+    # disk cache: same listing -> reuse, no ZIP metadata re-read at all
+    try:
+        with open(_PNB_CATALOG_PATH, encoding="utf-8") as f:
+            disk = json.load(f)
+        if (not force and disk.get("hash") == listing_hash
+                and isinstance(disk.get("items"), list)):
+            _pnb_catalog_mem.update({"items": disk["items"], "hash": listing_hash, "built_at": now})
+            return disk["items"]
+    except (OSError, ValueError):
+        pass
+    items = _pnb_build_catalog(listing)
+    tmp = _PNB_CATALOG_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"hash": listing_hash, "built_at": now, "items": items}, f, ensure_ascii=False)
+    os.replace(tmp, _PNB_CATALOG_PATH)
+    _pnb_catalog_mem.update({"items": items, "hash": listing_hash, "built_at": now})
+    return items
+
+def _pnb_get_zip_video_bytes(entry):
+    """Decompressed bytes of one video inside a ZIP (LRU-cached, 64 MB cap)."""
+    vid = entry["id"]
+    if vid in _pnb_zip_cache:
+        _pnb_zip_cache.move_to_end(vid)
+        return _pnb_zip_cache[vid]
+    # read only this ZIP's metadata (cached; rebuilt only if the ZIP changed)
+    meta = _pnb_zip_metadata(entry["zip"], entry.get("zip_size") or 0)
+    target = None
+    for v in meta["files"]:
+        if v["name"] == entry["inner"]:
+            target = v
+            break
+    if target is None:
+        raise ValueError("video not in ZIP metadata")
+    url = _pnb_cf_download_url(entry["zip"], _PNB_BUCKET, _PNB_BUCKET_ID)
+    comp = _pnb_fetch_range(url, target["offset"], target["offset"] + target["comp"])
+    if target["method"] == 0:
+        data = comp
+    elif target["method"] == 8:
+        data = _pnb_zlib.decompress(comp, -15)
+    else:
+        raise ValueError(f"unsupported ZIP method {target['method']}")
+    _pnb_zip_cache[vid] = data
+    _pnb_zip_cache.move_to_end(vid)
+    _pnb_zip_cache_bytes["n"] += len(data)
+    while (_pnb_zip_cache_bytes["n"] > _PNB_ZIP_CACHE_MB * 1000 * 1000
+           and len(_pnb_zip_cache) > 1):
+        _, old = _pnb_zip_cache.popitem(last=False)
+        _pnb_zip_cache_bytes["n"] -= len(old)
+    return data
+
+def _pnb_resolve(bid):
+    try:
+        for it in _pnb_get_catalog():
+            if it["id"] == bid:
+                return it
+    except Exception:
+        pass
+    return None
+
+def _playnow_catalog():
+    """B2 playnow catalog built in-process (merged b2test backend).
+    Cached in-process for 300 s. On ANY failure return [] so
+    the feed degrades to Drive-only instead of 500ing."""
+    now = time.time()
+    if _pn_cache["items"] is not None \
+            and now - _pn_cache["at"] < _PN_CACHE_TTL:
+        return _pn_cache["items"]
+    items = []
+    try:
+        items = [it for it in _pnb_get_catalog()
+                 if re.fullmatch(r"[0-9a-f]{12}", it.get("id") or "")]
+    except Exception:
+        items = []
+    _pn_cache["items"] = items
+    _pn_cache["at"] = now
+    return items
+
+
+def _pn_title(it):
+    name = (it.get("inner") or it.get("file") or "").split("/")[-1]
+    if name.lower().endswith(".mp4"):
+        name = name[:-4]
+    return name
+
+
+def _playnow_state_map():
+    try:
+        with _db() as conn:
+            rows = conn.execute(
+                "SELECT bid, seen_at, mark, mark_at, play_pos, "
+                "title FROM playnow_state").fetchall()
+        return {r["bid"]: dict(r) for r in rows}
+    except Exception:
+        return {}
+
+
+def _playnow_ensure(bid, title=""):
+    """Make sure a playnow_state row exists (title filled when
+    known) so later mark/seen/progress UPDATEs have a row."""
+    try:
+        with _db() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO playnow_state(bid, title) "
+                "VALUES(?, ?)", (bid, title or ""))
+            if title:
+                conn.execute(
+                    "UPDATE playnow_state SET title = ? WHERE "
+                    "bid = ? AND (title IS NULL OR title = '')",
+                    (title, bid))
+    except Exception:
+        pass
+
+
+def _merge_feed_lists(a, b):
+    """Proportionally interleave two ordered lists (Bresenham):
+    the mix ratio follows the list sizes, the order inside each
+    list is preserved."""
+    if not a:
+        return list(b)
+    if not b:
+        return list(a)
+    out = []
+    i = j = 0
+    na, nb = len(a), len(b)
+    while i < na or j < nb:
+        if j >= nb or (i < na and (i + 1) * nb <= (j + 1) * na):
+            out.append(a[i])
+            i += 1
+        else:
+            out.append(b[j])
+            j += 1
+    return out
+
+
+def _playnow_export_filename(title, bid):
+    t = (title or "").strip() or bid
+    return t if t.lower().endswith(".mp4") else t + ".mp4"
+
+
+def _sync_playnow_export():
+    """Rewrite playnow-likes/dislikes/seen.txt in DATA_DIR from
+    playnow_state (same two-space format as likes.txt) and fire
+    the B2 uploader at most once per 5 minutes. Best-effort:
+    the DB stays the source of truth and the next run retries."""
+    global _pn_last_upload_fire
+    try:
+        with _db() as conn:
+            rows = conn.execute(
+                "SELECT bid, title, seen_at, mark, mark_at "
+                "FROM playnow_state ORDER BY mark_at ASC, "
+                "bid ASC").fetchall()
+        for mark, fname in ((1, "playnow-likes.txt"),
+                            (2, "playnow-dislikes.txt")):
+            lines = ["%s  %s" % (r["bid"], _playnow_export_filename(
+                r["title"], r["bid"]))
+                for r in rows if r["mark"] == mark]
+            path = os.path.join(DATA_DIR, fname)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write("".join(line + "\n" for line in lines))
+            os.replace(tmp, path)
+        seen = [r for r in rows if r["seen_at"]]
+        seen.sort(key=lambda r: (r["seen_at"] or 0))
+        path = os.path.join(DATA_DIR, "playnow-seen.txt")
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write("".join(
+                "%s  %s\n" % (r["bid"], _playnow_export_filename(
+                    r["title"], r["bid"])) for r in seen))
+        os.replace(tmp, path)
+    except Exception:
+        pass
+    try:
+        now = time.time()
+        if now - _pn_last_upload_fire < 300:
+            return
+        script = os.path.join(DATA_DIR, "export_playnow.py")
+        if not os.path.exists(script):
+            return
+        _pn_last_upload_fire = now
+        subprocess.Popen(
+            ["python3", script],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True)
+    except Exception:
+        pass
+
+
 def delete_entry(entry_id):
     with _db() as conn:
         row = conn.execute("SELECT hash FROM entries WHERE id = ?",
@@ -3602,6 +4420,7 @@ def _cache_path(file_row):
 
 
 def _cache_file(file_row):
+    _prune_runtime_cache()
     p = _cache_path(file_row)
     return p if os.path.exists(p) else None
 
@@ -4101,6 +4920,21 @@ def _drive_token():
 
 def _drive_list(q):
     """One Drive files.list call; returns the files array."""
+    relay = _cred("drive_relay_url")
+    rtoken = _cred("drive_relay_token")
+    if relay and rtoken:
+        req = urllib.request.Request(
+            relay.rstrip("/") + "/api/drive/query",
+            data=json.dumps({"q": q}).encode(),
+            headers={"Authorization": rtoken,
+                     "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = json.loads(resp.read().decode("utf-8",
+                                                     "replace"))
+            return data.get("files") or []
+        except Exception as exc:
+            raise _DriveError("Drive \u4e2d\u7ee7\u67e5\u8be2\u5931\u8d25\uff1a%s" % str(exc)[:100])
     params = urllib.parse.urlencode({
         "q": q, "fields": "files(id,name,size)", "spaces": "drive",
         "pageSize": "10"})
@@ -4186,10 +5020,7 @@ def _remote_size_fast(remote_path):
     unavailable (credentials, network), fall back to the old
     refreshed AList listing so archiving degrades instead of
     breaking."""
-    try:
-        return _remote_size_drive(remote_path)
-    except _DriveError:
-        return _remote_size(remote_path)
+    return _remote_size(remote_path)
 
 
 
@@ -4407,91 +5238,2521 @@ def _ensure_worker():
 
 # --------------------------------------------------------- play links
 
-def _signed_url_raw(file_row):
-    try:
-        info = ALIST.fs_get(file_row["gpath"])
-    except AlistError as exc:
-        if "not found" not in str(exc):
-            raise
-        # AList resolves paths through its cached folder listing,
-        # which lags fresh uploads by minutes: refresh the parent
-        # listing once and retry before giving up.
-        parent = (file_row["gpath"] or "").rpartition("/")[0] or "/"
-        try:
-            ALIST.fs_list(parent)
-        except Exception:
-            pass
-        info = ALIST.fs_get(file_row["gpath"])
-    return (info or {}).get("raw_url") or "", (info or {}).get("sign") or ""
+def _od_rel(file_row):
+    return (file_row["gpath"] or "").strip().lstrip("/")
 
 
 def resolve_play_url(file_row):
-    """Browser-usable URL for an archived file: prefer AList's
-    raw_url when it already points at a public host (Google direct
-    link); otherwise rewrite the AList-local URL onto the public
-    video base (Caddy forwards /d/ and /p/ to loopback AList)."""
-    raw, sign = _signed_url_raw(file_row)
-    if raw.startswith("http://") or raw.startswith("https://"):
-        parsed = urllib.parse.urlparse(raw)
-        if parsed.hostname not in ("127.0.0.1", "localhost"):
-            return raw
-        path = parsed.path
-        if parsed.query:
-            path += "?" + parsed.query
-        return PUBLIC_VIDEO_BASE + path
-    if raw.startswith("/"):
-        return PUBLIC_VIDEO_BASE + raw
-    if sign:
-        return (PUBLIC_VIDEO_BASE + "/d" + file_row["gpath"]
-                + "?sign=" + urllib.parse.quote(sign))
-    return PUBLIC_VIDEO_BASE + "/d" + file_row["gpath"]
+    return "/web/vidlib/odplay?path=" + urllib.parse.quote(_od_rel(file_row), safe="/")
 
 
 _play_url_cache = {}
 
 
 def _play_url(file_row):
-    """resolve_play_url with a short in-process cache and retry:
-    a transient AList/Drive hiccup (seconds) must not surface as
-    a playback failure. Raises only after 3 failed attempts."""
-    key = file_row["hash"]
-    hit = _play_url_cache.get(key)
-    if hit and time.time() - hit[1] < 600:
-        return hit[0]
-    last = None
-    for attempt in range(3):
-        try:
-            url = resolve_play_url(file_row)
-            _play_url_cache[key] = (url, time.time())
-            return url
-        except Exception as exc:
-            last = exc
-            print("vidlib: play url resolve failed %s attempt %d: %s"
-                  % (key[:8], attempt + 1, str(exc)[:150]),
-                  flush=True)
-            if attempt < 2:
-                time.sleep(1.2)
-    raise last
+    return resolve_play_url(file_row)
 
 
 def resolve_loopback_url(file_row):
-    """Same signed URL but kept on the loopback AList origin, for
-    server-side streaming (WebDAV GET)."""
-    raw, sign = _signed_url_raw(file_row)
-    if raw.startswith("http://") or raw.startswith("https://"):
-        parsed = urllib.parse.urlparse(raw)
-        if parsed.hostname not in ("127.0.0.1", "localhost"):
-            return raw
-        path = parsed.path
-        if parsed.query:
-            path += "?" + parsed.query
-        return ALIST.base() + path
-    if raw.startswith("/"):
-        return ALIST.base() + raw
-    if sign:
-        return (ALIST.base() + "/d" + file_row["gpath"]
-                + "?sign=" + urllib.parse.quote(sign))
-    return ALIST.base() + "/d" + file_row["gpath"]
+    return ("http://127.0.0.1:18124/odplay?path="
+            + urllib.parse.quote(_od_rel(file_row), safe="/"))
+
+
+ALIST = AlistClient()
+
+
+def _od_fetch(rel, range_header=None, timeout=120):
+    tok = ALIST.login()
+    url = ALIST.base() + "/api/onedrive/get?name=" + urllib.parse.quote(rel, safe="/")
+    headers = {"Authorization": tok or "", "Connection": "close"}
+    if range_header:
+        headers["Range"] = range_header
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        return urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        if exc.code != 401:
+            raise
+    tok = ALIST.login(force=True)
+    headers["Authorization"] = tok or ""
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    return urllib.request.urlopen(req, timeout=timeout)
+
+# ------------------------------------------------- vpsod ZIP feed
+# ZIP archives in the vpsod OneDrive folder are a feed source:
+# vidlib parses the central directory itself (range reads only),
+# caches member metadata under DATA_DIR/zipmeta, and streams a
+# member's bytes on demand (stored members map ranges directly,
+# deflated members inflate sequentially from the member start).
+ZIP_VIDEO_EXTS = ("mp4", "mov", "m4v", "webm", "mkv")
+ZIP_DEFAULT_FALLBACK = "视频/抖音归档/Liked_Favorites.zip"
+
+
+def _zip_settings_path():
+    return os.path.join(DATA_DIR, "vidlib_zip.json")
+
+
+def _zip_default_path():
+    try:
+        with open(_zip_settings_path(), encoding="utf-8") as f:
+            return str(json.load(f).get("zip_path") or "").strip() or ZIP_DEFAULT_FALLBACK
+    except Exception:
+        return ZIP_DEFAULT_FALLBACK
+
+
+def _zip_set_default(path):
+    path = str(path or "").strip().strip("/")
+    if not path.lower().endswith(".zip"):
+        raise ValueError("路径需以 .zip 结尾")
+    with open(_zip_settings_path(), "w", encoding="utf-8") as f:
+        json.dump({"zip_path": path}, f, ensure_ascii=False)
+    return path
+
+
+def _zip_key(path):
+    return hashlib.sha1(path.encode("utf-8")).hexdigest()[:12]
+
+
+def _zip_probe_size(rel):
+    resp = _od_fetch(rel, "bytes=0-0", timeout=60)
+    try:
+        cr = resp.headers.get("Content-Range") or ""
+        resp.read()
+    finally:
+        resp.close()
+    m = re.search(r"/(\d+)\s*$", cr)
+    return int(m.group(1)) if m else 0
+
+
+def _zip_read(rel, start, end):
+    resp = _od_fetch(rel, "bytes=%d-%d" % (start, end), timeout=120)
+    try:
+        return resp.read()
+    finally:
+        resp.close()
+
+
+def _zip_decode_name(raw, flags):
+    if flags & 0x800:
+        return raw.decode("utf-8", "replace")
+    for enc in ("utf-8", "gbk", "cp437"):
+        try:
+            return raw.decode(enc)
+        except Exception:
+            continue
+    return raw.decode("utf-8", "replace")
+
+
+
+def _zip_meta_obs(path):
+    """Rebuild member meta for a novel zip from the hwd obs-gw
+    copy (zip=list). Local novel zips were deleted in the
+    2026-12-10 migration; without this, _zip_meta raised for
+    82/83 novel packages and toc/chapter/direct all 404ed."""
+    obs = _novel_obs_map().get(path) or {}
+    key = obs.get("obs_key") or ""
+    tok = _obs_token()
+    if not key or not tok:
+        return None
+    url = (_OBS_BASE + "/files/" + urllib.parse.quote(key)
+           + "?zip=list")
+    req = urllib.request.Request(
+        url, headers={"Authorization": "Bearer " + tok})
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        entries = json.load(resp).get("entries") or []
+    members = [{"name": e["name"], "size": e.get("size") or 0,
+                "csize": e.get("csize") or 0,
+                "method": e.get("method") or 0,
+                "lhoff": e.get("lho") or 0, "doff": -1}
+               for e in entries
+               if not e.get("name", "").endswith("/")]
+    if not members:
+        return None
+    meta = {"path": path, "size": obs.get("size") or 0,
+            "members": members}
+    cache = os.path.join(DATA_DIR, "zipmeta",
+                         _zip_key(path) + ".json")
+    try:
+        with open(cache, "w", encoding="utf-8") as f:
+            json.dump(meta, f, ensure_ascii=False)
+    except Exception:
+        pass
+    return meta
+
+
+def _zip_meta(path):
+    local = _zip_local_file(path)
+    if local:
+        return _zip_meta_local(path, local)
+    key = _zip_key(path)
+    meta_dir = os.path.join(DATA_DIR, "zipmeta")
+    os.makedirs(meta_dir, exist_ok=True)
+    cache = os.path.join(meta_dir, key + ".json")
+    try:
+        with open(cache, encoding="utf-8") as f:
+            meta = json.load(f)
+        if meta.get("path") == path and meta.get("size"):
+            return meta
+    except Exception:
+        pass
+    try:
+        meta = _zip_meta_obs(path)
+    except Exception:
+        meta = None
+    if meta:
+        return meta
+    # hwd unavailable and no cache: rebuild from the OD source
+    # central directory (range reads only).
+    size = (_novel_obs_map().get(path) or {}).get("size") or 0
+    if not size:
+        for z in _odzip_index(ODZIP_DIRS["novels"])["zips"]:
+            if z["path"] == path:
+                size = z["size"]
+                break
+    if not size:
+        raise ValueError("zip not localized: " + path)
+    tail_len = min(size, 1048576)
+    tail = _zip_read(path, size - tail_len, size - 1)
+    eocd = tail.rfind(b"PK\x05\x06")
+    if eocd < 0:
+        raise ValueError("不是有效的 ZIP")
+    cd_size, cd_off = struct.unpack_from("<II", tail, eocd + 12)
+    cd = _zip_read(path, cd_off, cd_off + cd_size - 1)
+    members = []
+    pos = 0
+    while pos + 46 <= len(cd) and cd[pos:pos + 4] == b"PK\x01\x02":
+        flags, method = struct.unpack_from("<HH", cd, pos + 8)
+        csize, usize = struct.unpack_from("<II", cd, pos + 20)
+        nlen, elen, clen = struct.unpack_from("<HHH", cd, pos + 28)
+        lhoff = struct.unpack_from("<I", cd, pos + 42)[0]
+        name = _zip_decode_name(cd[pos + 46:pos + 46 + nlen], flags)
+        if not name.endswith("/"):
+            members.append({"name": name, "size": usize, "csize": csize,
+                            "method": method, "lhoff": lhoff,
+                            "doff": -1})
+        pos += 46 + nlen + elen + clen
+    meta = {"path": path, "size": size, "members": members}
+    with open(cache, "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False)
+    return meta
+
+
+def _zip_data_offset(path, member):
+    if member.get("doff", -1) >= 0:
+        return member["doff"]
+    head = _zip_read(path, member["lhoff"], member["lhoff"] + 29)
+    nlen, elen = struct.unpack_from("<HH", head, 26)
+    doff = member["lhoff"] + 30 + nlen + elen
+    member["doff"] = doff
+    try:
+        cache = os.path.join(DATA_DIR, "zipmeta", _zip_key(path) + ".json")
+        with open(cache, encoding="utf-8") as f:
+            meta = json.load(f)
+        for m in meta.get("members", []):
+            if m.get("lhoff") == member["lhoff"] and m.get("name") == member.get("name"):
+                m["doff"] = doff
+        with open(cache, "w", encoding="utf-8") as f:
+            json.dump(meta, f, ensure_ascii=False)
+    except Exception:
+        pass
+    return doff
+
+
+def _zip_state_set(zid, mark=None, seen_at=None):
+    with _db() as conn:
+        conn.execute("INSERT OR IGNORE INTO zip_state(zid) VALUES(?)", (zid,))
+        if mark is not None:
+            conn.execute("UPDATE zip_state SET mark = ? WHERE zid = ?",
+                         (mark, zid))
+        if seen_at is not None:
+            conn.execute("UPDATE zip_state SET seen_at = ? WHERE zid = ?",
+                         (seen_at, zid))
+        conn.commit()
+
+def _zip_state_map():
+    with _db() as conn:
+        rows = conn.execute(
+            "SELECT zid, seen_at, mark, play_pos, title FROM zip_state").fetchall()
+    return {r["zid"]: dict(r) for r in rows}
+
+
+def _zip_ensure(zid, title=""):
+    with _db() as conn:
+        conn.execute("INSERT OR IGNORE INTO zip_state(zid, title) VALUES(?, ?)",
+                     (zid, title or ""))
+        if title:
+            conn.execute("UPDATE zip_state SET title = ? WHERE zid = ? AND title = ''",
+                         (title, zid))
+
+
+def _is_zv_id(v):
+    return isinstance(v, str) and v.startswith("zv:")
+
+
+
+ZIP_ARCHIVE_DIR = "视频/抖音归档"
+ZIP_CACHE_BUDGET = 1536 * 1024 * 1024  # lowered 2026-12-08: stop rebound past 6G free
+ZIP_PICK_MAX = 800 * 1024 * 1024
+ZIP_PICK_COUNT = 6
+_zip_batch_state = {"busy": False}
+
+
+def _zip_cache_dir():
+    d = os.path.join(DATA_DIR, "zipcache")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _zip_batch_path():
+    return os.path.join(DATA_DIR, "zipmeta", "batch.json")
+
+
+def _zip_batch():
+    try:
+        with open(_zip_batch_path(), encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def _zip_local_file(path):
+    batch = _zip_batch() or {}
+    local = (batch.get("local") or {}).get(path)
+    if local and os.path.isfile(local):
+        return local
+    ib = _imgbatch() or {}
+    local = (ib.get("local") or {}).get(path)
+    if local and os.path.isfile(local):
+        return local
+    mb = _musbatch() or {}
+    local = (mb.get("local") or {}).get(path)
+    if local and os.path.isfile(local):
+        return local
+    nloc = _novel_local_map().get(path) or {}
+    local = nloc.get("file") or ""
+    if local and os.path.isfile(local):
+        return local
+    return None
+
+
+def _zip_index(refresh=False):
+    os.makedirs(os.path.join(DATA_DIR, "zipmeta"), exist_ok=True)
+    cache = os.path.join(DATA_DIR, "zipmeta", "index.json")
+    if not refresh:
+        try:
+            with open(cache, encoding="utf-8") as f:
+                idx = json.load(f)
+            if time.time() - idx.get("scanned_at", 0) < 86400:
+                return idx
+        except Exception:
+            pass
+    zips = []
+
+    def walk(rel):
+        try:
+            items = ALIST.fs_list(rel, timeout=120)
+        except Exception:
+            return
+        for item in items:
+            child = rel + "/" + item["name"] if rel else item["name"]
+            if item["is_dir"]:
+                walk(child)
+            elif item["name"].lower().endswith(".zip"):
+                m = re.match(r"(\d{2})-", item["name"])
+                zips.append({"path": child, "size": item.get("size") or 0,
+                             "year": ("20" + m.group(1)) if m else ""})
+
+    walk(ZIP_ARCHIVE_DIR)
+    idx = {"scanned_at": time.time(), "zips": zips}
+    with open(cache, "w", encoding="utf-8") as f:
+        json.dump(idx, f, ensure_ascii=False)
+    return idx
+
+
+def _zip_download(path):
+    local = os.path.join(_zip_cache_dir(), _zip_key(path) + ".zip")
+    size = _zip_probe_size(path)
+    if os.path.isfile(local) and os.path.getsize(local) == size and size:
+        return local
+    resp = _od_fetch(path, None, timeout=1800)
+    tmp = local + ".part"
+    try:
+        with open(tmp, "wb") as f:
+            while True:
+                chunk = resp.read(1048576)
+                if not chunk:
+                    break
+                f.write(chunk)
+    finally:
+        resp.close()
+    os.replace(tmp, local)
+    return local
+
+
+def _zip_refresh_batch():
+    """Pick a batch of archive ZIPs by year, download them into the
+    local zipcache within budget, and build member metadata from the
+    local files. Playback never probes OneDrive."""
+    if _zip_batch_state["busy"]:
+        return _zip_batch()
+    _zip_batch_state["busy"] = True
+    try:
+        try:
+            _fav_build(upload=True)
+        except Exception:
+            pass
+        idx = _zip_index(refresh=True)
+        years = {}
+        for z in idx["zips"]:
+            if z["year"] and z["size"] > 0:
+                years.setdefault(z["year"], []).append(z)
+        rng = random.Random()
+        budget = ZIP_CACHE_BUDGET
+        # Window-weighted pick: the last half-year / one-year /
+        # two-year windows carry the main weight, earlier years get
+        # a small quota, one earliest-year ZIP is guaranteed, and
+        # ZIPs from recent batches are excluded (no repeats).
+        old_batch = _zip_batch() or {}
+        history = list(old_batch.get("history") or [])
+        for pth in old_batch.get("zips") or []:
+            if pth not in history:
+                history.append(pth)
+        recent_hist = set(history[-12:])
+        picks = []
+        if years:
+            newest = max(int(y) for y in years)
+            def weight(y):
+                age = newest - int(y)
+                if age <= 0:
+                    return 4.0
+                if age == 1:
+                    return 3.0
+                if age == 2:
+                    return 2.0
+                if age == 3:
+                    return 0.8
+                return 0.3
+            # Mandatory window slots: half-year / one-year /
+            # two-year windows each take their smallest pack.
+            # A window whose smallest pack is oversize (>2GB) is
+            # deferred to a later rotation instead of forcing it.
+            for age in (0, 1, 2):
+                y = str(newest - age)
+                if y not in years:
+                    continue
+                z = min(years[y], key=lambda t: t["size"])
+                if z["size"] > 2 * 1024 * 1024 * 1024:
+                    continue
+                if z["size"] <= budget and z not in picks:
+                    picks.append(z)
+                    budget -= z["size"]
+            earliest = min(years)
+            first = min(years[earliest], key=lambda t: t["size"])
+            if first["size"] <= budget and first not in picks:
+                picks.append(first)
+                budget -= first["size"]
+            pool = []
+            for y, zs in years.items():
+                for z in zs:
+                    if z not in picks and z["path"] not in recent_hist:
+                        pool.append((z, weight(y)))
+            if not pool:
+                pool = [(z, weight(y)) for y, zs in years.items()
+                        for z in zs if z not in picks]
+            while pool and len(picks) < ZIP_PICK_COUNT:
+                total_w = sum(w for _z, w in pool)
+                r = rng.random() * total_w
+                acc = 0.0
+                chosen = None
+                for i, (z, w) in enumerate(pool):
+                    acc += w
+                    if r <= acc:
+                        chosen = pool.pop(i)[0]
+                        break
+                if chosen is None:
+                    chosen = pool.pop()[0]
+                if chosen["size"] > budget:
+                    continue
+                picks.append(chosen)
+                budget -= chosen["size"]
+        local = {}
+        for z in picks:
+            try:
+                have = _zip_local_file(z["path"])
+                if not have:
+                    free = shutil.disk_usage(DATA_DIR).free
+                    if free < z["size"] + 200 * 1024 * 1024:
+                        continue
+                local[z["path"]] = _zip_download(z["path"])
+            except Exception:
+                pass
+        batch = {"batch_id": int(time.time()), "created_at": time.time(),
+                 "zips": [z["path"] for z in picks if z["path"] in local],
+                 "local": local,
+                 "history": (history + [z["path"] for z in picks
+                                         if z["path"] in local])[-24:]}
+        os.makedirs(os.path.join(DATA_DIR, "zipmeta"), exist_ok=True)
+        with open(_zip_batch_path(), "w", encoding="utf-8") as f:
+            json.dump(batch, f, ensure_ascii=False)
+        keep = {os.path.basename(v) for v in local.values()}
+        for _b in (_imgbatch(), _musbatch()):
+            for v in ((_b or {}).get("local") or {}).values():
+                keep.add(os.path.basename(v))
+        for name in os.listdir(_zip_cache_dir()):
+            if (name.endswith(".zip") or name.endswith(".part")) and name not in keep:
+                try:
+                    os.remove(os.path.join(_zip_cache_dir(), name))
+                except OSError:
+                    pass
+        return batch
+    finally:
+        _zip_batch_state["busy"] = False
+
+
+def _zip_meta_local(path, local):
+    size = os.path.getsize(local)
+    with open(local, "rb") as f:
+        f.seek(max(0, size - 1048576))
+        tail = f.read()
+        base = size - len(tail)
+        eocd = tail.rfind(b"PK\x05\x06")
+        if eocd < 0:
+            raise ValueError("不是有效的 ZIP")
+        cd_size, cd_off = struct.unpack_from("<II", tail, eocd + 12)
+        f.seek(cd_off)
+        cd = f.read(cd_size)
+    members = []
+    pos = 0
+    while pos + 46 <= len(cd) and cd[pos:pos + 4] == b"PK\x01\x02":
+        flags, method = struct.unpack_from("<HH", cd, pos + 8)
+        csize, usize = struct.unpack_from("<II", cd, pos + 20)
+        nlen, elen, clen = struct.unpack_from("<HHH", cd, pos + 28)
+        lhoff = struct.unpack_from("<I", cd, pos + 42)[0]
+        name = _zip_decode_name(cd[pos + 46:pos + 46 + nlen], flags)
+        if not name.endswith("/"):
+            members.append({"name": name, "size": usize, "csize": csize,
+                            "method": method, "lhoff": lhoff, "doff": -1})
+        pos += 46 + nlen + elen + clen
+    return {"path": path, "size": size, "members": members, "local": local}
+
+
+def _zip_stream_local(local, member, start, end):
+    with open(local, "rb") as f:
+        f.seek(member["lhoff"])
+        head = f.read(30)
+        nlen, elen = struct.unpack_from("<HH", head, 26)
+        doff = member["lhoff"] + 30 + nlen + elen
+        if member["method"] == 0:
+            f.seek(doff + start)
+            remaining = end - start + 1
+            while remaining > 0:
+                chunk = f.read(min(262144, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                yield chunk
+            return
+        f.seek(doff)
+        cend = doff + member["csize"]
+        decomp = zlib.decompressobj(-zlib.MAX_WBITS)
+        produced = 0
+        while f.tell() < cend:
+            chunk = f.read(min(262144, cend - f.tell()))
+            if not chunk:
+                break
+            out = decomp.decompress(chunk)
+            if not out:
+                continue
+            seg_start = produced
+            produced += len(out)
+            if produced <= start:
+                continue
+            lo = max(0, start - seg_start)
+            hi = min(len(out), end - seg_start + 1)
+            if hi > lo:
+                yield out[lo:hi]
+            if produced > end:
+                break
+
+
+# ------------------------------------------------- MP4 virtual faststart
+# Archive MP4s keep moov at the end, so browsers must fetch the tail
+# before the first frame. For local stored members we serve a virtual
+# faststart layout (moov moved before mdat, chunk offsets patched)
+# without touching the ZIP.
+_fs_cache = {}
+_fs_warm_busy = [False]
+
+
+def _fs_cache_put(key, info):
+    _fs_cache[key] = info
+    total = 0
+    for v in _fs_cache.values():
+        if v:
+            total += len(v.get("full") or v.get("moov") or b"")
+    while total > 100 * 1024 * 1024 and len(_fs_cache) > 1:
+        old_key = next(iter(_fs_cache))
+        old = _fs_cache.pop(old_key)
+        if old:
+            total -= len(old.get("full") or old.get("moov") or b"")
+
+
+def _fs_warm(zids):
+    if _fs_warm_busy[0]:
+        return
+    _fs_warm_busy[0] = True
+    try:
+        for zid in zids:
+            try:
+                meta, member = _zip_member(zid)
+                if meta and member and meta.get("local"):
+                    _fs_info(meta["local"], member)
+            except Exception:
+                pass
+    finally:
+        _fs_warm_busy[0] = False
+
+
+def _fs_member_doff(local, member):
+    with open(local, "rb") as f:
+        f.seek(member["lhoff"])
+        head = f.read(30)
+        nlen, elen = struct.unpack_from("<HH", head, 26)
+        return member["lhoff"] + 30 + nlen + elen
+
+
+def _fs_patch_moov(moov, delta):
+    out = bytearray(moov)
+
+    def walk(start, end):
+        pos = start
+        while pos + 8 <= end:
+            size = struct.unpack_from(">I", out, pos)[0]
+            typ = bytes(out[pos + 4:pos + 8])
+            hdr = 8
+            if size == 1:
+                size = struct.unpack_from(">Q", out, pos + 8)[0]
+                hdr = 16
+            elif size == 0:
+                size = end - pos
+            if size < hdr or pos + size > end:
+                return
+            if typ in (b"moov", b"trak", b"mdia", b"minf", b"stbl"):
+                walk(pos + hdr, pos + size)
+            elif typ == b"stco":
+                count = struct.unpack_from(">I", out, pos + hdr + 4)[0]
+                for i in range(count):
+                    off = pos + hdr + 8 + i * 4
+                    val = struct.unpack_from(">I", out, off)[0]
+                    struct.pack_into(">I", out, off, val + delta)
+            elif typ == b"co64":
+                count = struct.unpack_from(">I", out, pos + hdr + 4)[0]
+                for i in range(count):
+                    off = pos + hdr + 8 + i * 8
+                    val = struct.unpack_from(">Q", out, off)[0]
+                    struct.pack_into(">Q", out, off, val + delta)
+            pos += size
+
+    walk(0, len(out))
+    return bytes(out)
+
+
+def _fs_info(local, member):
+    ext = member["name"].rsplit(".", 1)[-1].lower() if "." in member["name"] else ""
+    if ext not in ("mp4", "m4v", "mov"):
+        return None
+    if member["size"] > 67108864:
+        return None
+    key = (local, member["lhoff"], member["size"])
+    if key in _fs_cache:
+        return _fs_cache[key]
+    info = None
+    try:
+        if member.get("method") != 0:
+            data = b"".join(_zip_stream_local(local, member, 0,
+                                              member["size"] - 1))
+            if len(data) == member["size"]:
+                pos = 0
+                boxes = []
+                while pos + 8 <= len(data):
+                    size = struct.unpack_from(">I", data, pos)[0]
+                    typ = data[pos + 4:pos + 8]
+                    if size == 1:
+                        size = struct.unpack_from(">Q", data, pos + 8)[0]
+                    elif size == 0:
+                        size = len(data) - pos
+                    if size < 8 or pos + size > len(data):
+                        break
+                    boxes.append((typ, pos, size))
+                    pos += size
+                mdat = next((b for b in boxes if b[0] == b"mdat"), None)
+                moov = next((b for b in boxes if b[0] == b"moov"), None)
+                if mdat and moov and moov[1] > mdat[1]:
+                    patched = _fs_patch_moov(
+                        data[moov[1]:moov[1] + moov[2]], moov[2])
+                    full = (data[:mdat[1]] + patched
+                            + data[mdat[1]:mdat[1] + mdat[2]]
+                            + data[moov[1] + moov[2]:])
+                    info = {"full": full}
+            _fs_cache_put(key, info)
+            return info
+        doff = _fs_member_doff(local, member)
+        total = member["size"]
+        boxes = []
+        with open(local, "rb") as f:
+            pos = 0
+            while pos + 8 <= total:
+                f.seek(doff + pos)
+                head = f.read(16)
+                if len(head) < 8:
+                    break
+                size = struct.unpack_from(">I", head, 0)[0]
+                typ = head[4:8]
+                if size == 1:
+                    size = struct.unpack_from(">Q", head, 8)[0]
+                elif size == 0:
+                    size = total - pos
+                if size < 8 or pos + size > total:
+                    break
+                boxes.append((typ, pos, size))
+                pos += size
+        mdat = next((b for b in boxes if b[0] == b"mdat"), None)
+        moov = next((b for b in boxes if b[0] == b"moov"), None)
+        if mdat and moov and moov[1] > mdat[1]:
+            with open(local, "rb") as f:
+                f.seek(doff + moov[1])
+                moov_bytes = f.read(moov[2])
+            if len(moov_bytes) == moov[2]:
+                info = {"mdat_start": mdat[1], "mdat_size": mdat[2],
+                        "moov_size": moov[2],
+                        "moov": _fs_patch_moov(moov_bytes, moov[2])}
+    except Exception:
+        info = None
+    _fs_cache_put(key, info)
+    return info
+
+
+def _fs_stream(local, member, info, start, end):
+    if info.get("full") is not None:
+        data = info["full"]
+        pos = start
+        while pos <= end:
+            chunk = data[pos:min(end + 1, pos + 262144)]
+            if not chunk:
+                break
+            yield chunk
+            pos += len(chunk)
+        return
+    ms = info["mdat_start"]
+    msz = info["mdat_size"]
+    vsz = info["moov_size"]
+    v = start
+    while v <= end:
+        if v < ms:
+            seg_end = min(end, ms - 1)
+            yield from _zip_stream_local(local, member, v, seg_end)
+            v = seg_end + 1
+        elif v < ms + vsz:
+            seg_end = min(end, ms + vsz - 1)
+            yield info["moov"][v - ms:seg_end - ms + 1]
+            v = seg_end + 1
+        elif v < ms + vsz + msz:
+            seg_end = min(end, ms + vsz + msz - 1)
+            yield from _zip_stream_local(local, member, v - vsz, seg_end - vsz)
+            v = seg_end + 1
+        else:
+            yield from _zip_stream_local(local, member, v, end)
+            v = end + 1
+
+
+def _zip_export_marks():
+    state = _zip_state_map()
+    lines = {1: [], 2: [], "seen": []}
+    for zid, st in sorted(state.items()):
+        title = st.get("title") or ""
+        if st.get("mark") == 1:
+            lines[1].append("%s  %s" % (zid, title))
+        elif st.get("mark") == 2:
+            lines[2].append("%s  %s" % (zid, title))
+        if st.get("seen_at"):
+            lines["seen"].append("%s  %s" % (zid, title))
+    for key, fname in ((1, "zip-likes.txt"), (2, "zip-dislikes.txt"),
+                       ("seen", "zip-seen.txt")):
+        local = os.path.join(DATA_DIR, fname)
+        with open(local, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines[key]) + ("\n" if lines[key] else ""))
+        ALIST.upload_file(local, ZIP_ARCHIVE_DIR + "/" + fname)
+    return {"likes": len(lines[1]), "dislikes": len(lines[2]),
+            "seen": len(lines["seen"])}
+
+
+def _parse_likes(title):
+    """标题里的点赞数：KB 为 1024 单位（1.7 KB / KB5 均按 ×1024）。"""
+    t = str(title or "")
+    m = re.search(r"(\d+(?:\.\d+)?)\s*KB\b", t, re.I)
+    if not m:
+        m = re.search(r"\bKB(\d+(?:\.\d+)?)", t, re.I)
+    if not m:
+        m = re.search(r"(\d+(?:\.\d+)?)\s*B\b", t, re.I)
+        if m:
+            try:
+                return int(round(float(m.group(1))))
+            except ValueError:
+                return 0
+        return 0
+    try:
+        return int(round(float(m.group(1)) * 1024))
+    except ValueError:
+        return 0
+
+
+def _parse_author(title):
+    t = str(title or "").strip()
+    m = re.match(r"^(.+?)\s*\.?\s*\d{2}-\d{2}[A-Za-z]?\b", t)
+    if m:
+        return m.group(1).strip(" .")
+    parts = t.split()
+    return parts[0][:30] if parts else ""
+
+
+def _search_query(title, author=""):
+    """抖音搜索词：用户名 + 标题正文，去掉日期码、点赞数等额外数据。"""
+    t = str(title or "").strip()
+    t = re.sub(r"\.(mp4|mov|m4v|webm|mkv)$", "", t, flags=re.I)
+    author = str(author or "").strip()
+    if author and t.startswith(author):
+        t = t[len(author):]
+    t = re.sub(r"\b\d{2}-\d{2}[A-Za-z]?\d*\b", " ", t)
+    t = re.sub(r"\d+(?:\.\d+)?\s*(?:KB|B)\b", " ", t, flags=re.I)
+    t = re.sub(r"\bKB\d+(?:\.\d+)?", " ", t, flags=re.I)
+    t = re.sub(r"\b\d{12,}\b", " ", t)
+    t = re.sub(r"\(\d+\)\s*$", "", t)
+    t = re.sub(r"^\s*\d{1,2}月\d{1,2}日\s*", "", t)
+    t = re.sub(r"^\s*\d{1,2}月\s+", "", t)
+    t = re.sub(r"\s+", " ", t).strip(" .·-")
+    return (author + " " + t).strip() if author else t
+
+
+def _dk_name(title, author=""):
+    return "n:" + re.sub(r"\s+", "", _search_query(title, author).lower())
+
+
+def _dk_head(data, size):
+    return "h:" + hashlib.sha256(data[:1048576]).hexdigest() + ":" + str(size)
+
+
+def _drive_dks(r):
+    author = r["artist"] or _parse_author(r["title"])
+    keys = [_dk_name(r["title"], author)]
+    cache = _cache_file(r)
+    if cache:
+        try:
+            with open(cache, "rb") as f:
+                keys.insert(0, _dk_head(f.read(1048576), r["size"] or 0))
+        except OSError:
+            pass
+    return keys
+
+
+def _zip_hhash_cache():
+    path = os.path.join(DATA_DIR, "zipmeta", "hhash.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f), path
+    except Exception:
+        return {}, path
+
+
+def _zip_member_dks(path, member, zid, title, author, hcache, budget=None):
+    keys = [_dk_name(title, author)]
+    hk = hcache.get(zid)
+    if not hk and (budget is None or budget[0] > 0):
+        if budget is not None:
+            budget[0] -= 1
+        try:
+            n = min(member["size"], 1048576)
+            local = _zip_local_file(path)
+            if local:
+                head = b"".join(_zip_stream_local(local, member, 0, n - 1))
+            elif member["method"] == 0:
+                doff = _zip_data_offset(path, member)
+                head = _zip_read(path, doff, doff + n - 1)
+            else:
+                head = b"".join(_zip_inflate_stream(path, member, 0, n - 1))
+            hk = _dk_head(head, member["size"])
+            hcache[zid] = hk
+        except Exception:
+            hk = None
+    if hk:
+        keys.insert(0, hk)
+    return keys
+
+
+_zip_hhash_busy = [False]
+
+
+def _zip_hhash_fill_async(paths):
+    if _zip_hhash_busy[0]:
+        return
+    _zip_hhash_busy[0] = True
+
+    def run():
+        try:
+            hcache, hcache_path = _zip_hhash_cache()
+            budget = [60]
+            for path in paths:
+                try:
+                    meta = _zip_meta(path)
+                except Exception:
+                    continue
+                key = _zip_key(path)
+                for i, m in enumerate(meta["members"]):
+                    if budget[0] <= 0:
+                        break
+                    ext = m["name"].rsplit(".", 1)[-1].lower() if "." in m["name"] else ""
+                    if ext not in ZIP_VIDEO_EXTS:
+                        continue
+                    zid = "%s:%d" % (key, i)
+                    if zid in hcache:
+                        continue
+                    title = m["name"].rsplit("/", 1)[-1]
+                    _zip_member_dks(path, m, zid, title, _parse_author(title), hcache, budget)
+            try:
+                with open(hcache_path, "w", encoding="utf-8") as f:
+                    json.dump(hcache, f)
+            except OSError:
+                pass
+        finally:
+            _zip_hhash_busy[0] = False
+
+    threading.Thread(target=run, daemon=True).start()
+
+
+def _zip_items():
+    batch = _zip_batch()
+    paths = (batch or {}).get("zips") or [_zip_default_path()]
+    _localmap = (batch or {}).get("local") or {}
+    if (not batch or any(pth not in _localmap for pth in paths)) and not _zip_batch_state["busy"]:
+        threading.Thread(target=_zip_refresh_batch, daemon=True).start()
+    state = _zip_state_map()
+    hcache, hcache_path = _zip_hhash_cache()
+    hcache_before = len(hcache)
+    hbudget = [0]
+    _zip_hhash_fill_async(paths)
+    items = []
+    for path in paths:
+      try:
+        meta = _zip_meta(path)
+      except Exception:
+        continue
+      key = _zip_key(path)
+      for i, m in enumerate(meta["members"]):
+        ext = m["name"].rsplit(".", 1)[-1].lower() if "." in m["name"] else ""
+        if ext not in ZIP_VIDEO_EXTS:
+            continue
+        zid = "%s:%d" % (key, i)
+        st = state.get(zid) or {}
+        title = m["name"].rsplit("/", 1)[-1]
+        items.append({
+            "id": "zv:" + zid, "title": title, "tags": "",
+            "author": _parse_author(title), "likes": _parse_likes(title), "search_query": _search_query(title, _parse_author(title)),
+            "dks": _zip_member_dks(path, m, zid, title, _parse_author(title), hcache, hbudget),
+            "source": "vpsod", "duration": 0, "size": m["size"],
+            "ext": ext, "width": 0, "height": 0,
+            "seen": bool(st.get("seen_at")), "pos": st.get("play_pos") or 0,
+            "mark": st.get("mark") or 0, "thumb": "",
+            "stream": "api/zipplay/" + zid,
+            "short": m["size"] <= SHORT_MAX_BYTES,
+            "cached": False, "is_zip": True, "local": bool(meta.get("local")),
+        })
+    if items and all(x["seen"] for x in items) and not _zip_batch_state["busy"]:
+        threading.Thread(target=_zip_refresh_batch, daemon=True).start()
+    if len(hcache) != hcache_before:
+        try:
+            with open(hcache_path, "w", encoding="utf-8") as f:
+                json.dump(hcache, f)
+        except OSError:
+            pass
+    return items
+
+
+# ------------------------------------------------- favorites retention
+# Liked ZIP videos keep their zip_state record across batches. At
+# rotation the liked videos plus related ones from the outgoing
+# batch (same author, or highly tag-similar titles, capped at
+# FAV_RELATED_MULT x the liked count) are packed into a local
+# favorites ZIP, uploaded to OneDrive, and stay watchable locally
+# under the feed's favorites source.
+FAV_PACK_DIR = "视频/收藏精选"
+FAV_RELATED_MULT = 5
+FAV_LOCAL_KEEP = 5
+_fav_state = {"busy": False}
+
+
+def _fav_dir():
+    d = os.path.join(DATA_DIR, "favpack")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _fav_manifest():
+    try:
+        with open(os.path.join(_fav_dir(), "manifest.json"),
+                  encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {"packs": []}
+
+
+def _fav_save_manifest(man):
+    tmp = os.path.join(_fav_dir(), "manifest.json.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(man, f, ensure_ascii=False)
+    os.replace(tmp, os.path.join(_fav_dir(), "manifest.json"))
+
+
+def _title_tokens(title):
+    t = str(title or "")
+    tags = set(re.findall(r"#(\S+)", t))
+    t = re.sub(r"\.\w{2,4}$", "", t)
+    t = re.sub(r"\d{15,}", " ", t)
+    t = re.sub(r"\d{2}-\d{2}[A-Za-z]?", " ", t)
+    author = _parse_author(title)
+    if author:
+        t = t.replace(author, " ", 1)
+    t = re.sub(r"[^\w\u4e00-\u9fff]+", " ", t)
+    grams = set()
+    for w in t.split():
+        if len(w) <= 2:
+            grams.add(w)
+        else:
+            for i in range(len(w) - 1):
+                grams.add(w[i:i + 2])
+    grams.update("#" + x for x in tags)
+    return grams
+
+
+def _fav_batch_members(batch):
+    local = (batch or {}).get("local") or {}
+    state = _zip_state_map()
+    members = []
+    for path in (batch or {}).get("zips") or []:
+        if path not in local:
+            continue
+        try:
+            meta = _zip_meta(path)
+        except Exception:
+            continue
+        key = _zip_key(path)
+        for i, m in enumerate(meta["members"]):
+            ext = m["name"].rsplit(".", 1)[-1].lower() if "." in m["name"] else ""
+            if ext not in ZIP_VIDEO_EXTS:
+                continue
+            zid = "%s:%d" % (key, i)
+            title = m["name"].rsplit("/", 1)[-1]
+            st = state.get(zid) or {}
+            members.append({
+                "zid": zid, "title": title, "author": _parse_author(title),
+                "size": m["size"], "ext": ext, "member": m["name"],
+                "local": local[path], "mark": st.get("mark") or 0,
+                "seen": bool(st.get("seen_at")),
+                "pos": st.get("play_pos") or 0,
+            })
+    return members
+
+
+def _fav_build(upload=False):
+    if _fav_state["busy"]:
+        return None
+    _fav_state["busy"] = True
+    try:
+        batch = _zip_batch() or {}
+        members = _fav_batch_members(batch)
+        seeds = [m for m in members if m["mark"] == 1]
+        if not seeds:
+            return None
+        batch_id = batch.get("batch_id") or 0
+        signature = "%s|%s" % (batch_id,
+                               ",".join(sorted(m["zid"] for m in seeds)))
+        man = _fav_manifest()
+        pack = None
+        for p in man["packs"]:
+            if p.get("batch_id") == batch_id:
+                pack = p
+                break
+        pack_path = os.path.join(_fav_dir(), pack["name"]) if pack else ""
+        if not (pack and pack.get("signature") == signature
+                and os.path.exists(pack_path)):
+            seed_authors = {m["author"] for m in seeds if m["author"]}
+            seed_tokens = [_title_tokens(m["title"]) for m in seeds]
+            related = []
+            for m in members:
+                if m["mark"] == 1 or m["mark"] == 2:
+                    continue
+                author_hit = bool(m["author"]) and m["author"] in seed_authors
+                toks = _title_tokens(m["title"])
+                sim = 0.0
+                for stoks in seed_tokens:
+                    union = toks | stoks
+                    if union:
+                        sim = max(sim, len(toks & stoks) / len(union))
+                if author_hit or sim >= 0.30:
+                    related.append((0 if author_hit else 1, -sim, m["zid"], m, sim))
+            related.sort(key=lambda x: (x[0], x[1], x[2]))
+            related = related[:FAV_RELATED_MULT * len(seeds)]
+            pack_items = []
+            for m in seeds:
+                pack_items.append((m, "like", 1.0))
+            for _tier, _ns, _zid, m, sim in related:
+                pack_items.append((m, "author" if _tier == 0 else "tag", sim))
+            import zipfile as _zf
+            name = "fav-%s.zip" % batch_id
+            pack_path = os.path.join(_fav_dir(), name)
+            tmp_path = pack_path + ".tmp"
+            with _zf.ZipFile(tmp_path, "w", _zf.ZIP_STORED) as out:
+                for m, _reason, _sim in pack_items:
+                    arc = m["zid"].replace(":", "_") + "." + m["ext"]
+                    info = _zf.ZipInfo(arc)
+                    info.compress_type = _zf.ZIP_STORED
+                    with _zf.ZipFile(m["local"]) as zin:
+                        with zin.open(m["member"]) as fin:
+                            with out.open(info, "w") as fout:
+                                shutil.copyfileobj(fin, fout, 262144)
+            os.replace(tmp_path, pack_path)
+            items = []
+            for m, reason, sim in pack_items:
+                items.append({
+                    "zid": m["zid"], "title": m["title"],
+                    "author": m["author"], "size": m["size"],
+                    "ext": m["ext"], "reason": reason,
+                    "score": round(float(sim), 3),
+                })
+            if pack is None:
+                pack = {"name": name, "batch_id": batch_id}
+                man["packs"].append(pack)
+            pack.update({"name": name, "signature": signature,
+                         "created_at": time.time(), "items": items,
+                         "local": True})
+            _fav_save_manifest(man)
+        if upload and pack.get("uploaded_signature") != signature:
+            try:
+                ALIST.fs_mkdir(FAV_PACK_DIR)
+            except Exception:
+                pass
+            ALIST.upload_file(pack_path, FAV_PACK_DIR + "/" + pack["name"])
+            pack["uploaded_at"] = time.time()
+            pack["uploaded_signature"] = signature
+            _fav_save_manifest(man)
+        man["packs"].sort(key=lambda p: p.get("created_at") or 0)
+        local_packs = [p for p in man["packs"] if p.get("local")]
+        for p in local_packs[:-FAV_LOCAL_KEEP]:
+            try:
+                os.remove(os.path.join(_fav_dir(), p["name"]))
+            except OSError:
+                pass
+            p["local"] = False
+        _fav_save_manifest(man)
+        return pack
+    finally:
+        _fav_state["busy"] = False
+
+
+def _fav_items():
+    man = _fav_manifest()
+    batch = _zip_batch() or {}
+    members = _fav_batch_members(batch)
+    seeds = [m for m in members if m["mark"] == 1]
+    signature = "%s|%s" % (batch.get("batch_id") or 0,
+                           ",".join(sorted(m["zid"] for m in seeds)))
+    current = None
+    for p in man["packs"]:
+        if p.get("batch_id") == (batch.get("batch_id") or 0):
+            current = p
+    stale = bool(seeds) and (current is None
+                             or current.get("signature") != signature)
+    if stale and not man["packs"]:
+        try:
+            _fav_build()
+            man = _fav_manifest()
+        except Exception:
+            pass
+    elif stale:
+        threading.Thread(target=_fav_build, daemon=True).start()
+    state = _zip_state_map()
+    items = []
+    packs = [p for p in man["packs"] if p.get("local")
+             and os.path.exists(os.path.join(_fav_dir(), p["name"]))]
+    packs.sort(key=lambda p: -(p.get("created_at") or 0))
+    for p in packs:
+        for idx, it in enumerate(p.get("items") or []):
+            st = state.get(it["zid"]) or {}
+            items.append({
+                "id": "zv:" + it["zid"], "title": it["title"], "tags": "",
+                "author": it.get("author") or "",
+                "likes": _parse_likes(it["title"]),
+                "search_query": _search_query(it["title"], it.get("author") or ""),
+                "dks": [], "source": "fav", "duration": 0,
+                "size": it.get("size") or 0, "ext": it.get("ext") or "mp4",
+                "width": 0, "height": 0,
+                "seen": bool(st.get("seen_at")),
+                "pos": st.get("play_pos") or 0,
+                "mark": st.get("mark") or 0, "thumb": "",
+                "stream": "api/favplay/%s/%d" % (p["name"], idx),
+                "short": (it.get("size") or 0) <= SHORT_MAX_BYTES,
+                "cached": True, "is_zip": True, "local": True,
+            })
+    return items
+
+
+ODZIP_DIRS = {"music": "音乐", "images": "图片", "novels": "小说"}
+ODZIP_EXTS = {
+    "music": ("mp3", "flac", "m4a", "aac", "ogg", "wav", "wma", "ape"),
+    "images": ("jpg", "jpeg", "png", "webp", "gif", "bmp"),
+    "novels": ("txt", "md"),
+}
+
+
+def _odzip_index(rel_dir):
+    os.makedirs(os.path.join(DATA_DIR, "zipmeta"), exist_ok=True)
+    cache = os.path.join(DATA_DIR, "zipmeta",
+                         "odidx-" + _zip_key(rel_dir) + ".json")
+    old = None
+    try:
+        with open(cache, encoding="utf-8") as f:
+            old = json.load(f)
+        if time.time() - old.get("scanned_at", 0) < 86400:
+            return old
+    except Exception:
+        pass
+    zips = []
+
+    def walk(rel, depth=0):
+        try:
+            items = ALIST.fs_list(rel, timeout=120)
+        except Exception:
+            return
+        for item in items:
+            child = rel + "/" + item["name"] if rel else item["name"]
+            if item["is_dir"]:
+                if depth < 2:
+                    walk(child, depth + 1)
+            elif item["name"].lower().endswith(".zip"):
+                zips.append({"path": child, "size": item.get("size") or 0})
+
+    walk(rel_dir)
+    if not zips and old and old.get("zips"):
+        return old
+    if not zips:
+        return {"scanned_at": 0, "zips": []}
+    idx = {"scanned_at": time.time(), "zips": zips}
+    with open(cache, "w", encoding="utf-8") as f:
+        json.dump(idx, f, ensure_ascii=False)
+    return idx
+
+
+def _odzip_all_paths():
+    paths = []
+    try:
+        paths += [z["path"] for z in _zip_index()["zips"]]
+    except Exception:
+        pass
+    for rel_dir in ODZIP_DIRS.values():
+        try:
+            paths += [z["path"] for z in _odzip_index(rel_dir)["zips"]]
+        except Exception:
+            pass
+    return paths
+
+
+def _odzip_members(path, kind):
+    meta = _zip_meta(path)
+    key = _zip_key(path)
+    exts = ODZIP_EXTS[kind]
+    out = []
+    for i, m in enumerate(meta["members"]):
+        ext = m["name"].rsplit(".", 1)[-1].lower() if "." in m["name"] else ""
+        if ext not in exts:
+            continue
+        out.append({"zid": "%s:%d" % (key, i),
+                    "title": m["name"].rsplit("/", 1)[-1],
+                    "cat": m["name"].rsplit("/", 1)[0] if "/" in m["name"] else "",
+                    "size": m["size"], "ext": ext})
+    return out
+
+
+def _odzip_thumb(zid):
+    meta, member = _zip_member(zid)
+    if member is None:
+        return None
+    os.makedirs(THUMB_DIR, exist_ok=True)
+    thumb = os.path.join(THUMB_DIR, "odzip-" + zid.replace(":", "_") + ".jpg")
+    if os.path.isfile(thumb) and os.path.getsize(thumb) > 0:
+        return thumb
+    n = member["size"]
+    if n > 30 * 1024 * 1024:
+        return None
+    local = _zip_local_file(meta["path"])
+    if local:
+        data = b"".join(_zip_stream_local(local, member, 0, n - 1))
+    elif member["method"] == 0:
+        doff = _zip_data_offset(meta["path"], member)
+        data = _zip_read(meta["path"], doff, doff + n - 1)
+    else:
+        data = b"".join(_zip_inflate_stream(meta["path"], member, 0, n - 1))
+    try:
+        from PIL import Image
+        import io as _io
+        im = Image.open(_io.BytesIO(data)).convert("RGB")
+        im.thumbnail((480, 480))
+        im.save(thumb, "JPEG", quality=80)
+        return thumb
+    except Exception:
+        return None
+
+
+
+
+# ---- OD novel zip reading (same direct-read logic as music/images) ----
+
+def _novel_zip_hash(zid):
+    return "odzip-" + zid.replace(":", "_")
+
+
+def _novel_zip_table():
+    with _db() as conn:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS novel_zip_read ("
+            "zid TEXT PRIMARY KEY, title TEXT DEFAULT '', "
+            "chapter INTEGER DEFAULT 0, offset INTEGER DEFAULT 0, "
+            "percent REAL DEFAULT 0, star INTEGER DEFAULT 0, "
+            "updated_at REAL DEFAULT 0)")
+
+
+_NOVEL_TEXT_MEM = {}
+_NOVEL_TEXT_MEM_ORDER = []
+
+
+def _novel_zip_text(zid):
+    """Decoded text of an OD novel member. The zip stays zipped on
+    disk (local mirror or OD); the member is inflated in memory
+    only and never written out as extracted text. A two-book
+    in-memory cache keeps chapter flips fast."""
+    h = _novel_zip_hash(zid)
+    if h in _NOVEL_TEXT_MEM:
+        return _NOVEL_TEXT_MEM[h], h
+    meta, member = _zip_member(zid)
+    if member is None:
+        raise ValueError("小说不存在。")
+    if member["size"] > 96 * 1024 * 1024:
+        raise ValueError("小说文件过大。")
+    raw, _m = _imgbatch_member_bytes(zid)
+    if raw is None:
+        raise ValueError("正文暂不可用（读取失败）。")
+    text, enc = _decode_txt(raw)
+    if _novel_meta(h) is None:
+        _store_novel_meta(h, text, enc, defer_ai=True)
+    _NOVEL_TEXT_MEM[h] = text
+    _NOVEL_TEXT_MEM_ORDER.append(h)
+    while len(_NOVEL_TEXT_MEM_ORDER) > 2:
+        old = _NOVEL_TEXT_MEM_ORDER.pop(0)
+        _NOVEL_TEXT_MEM.pop(old, None)
+    return text, h
+
+
+# ---- local mirror of all novel zips + reading-state cloud export ----
+_NOVEL_SYNC_BUSY = {"busy": False}
+_NOVEL_EXPORT_STATE = {"busy": False, "dirty": False, "last": 0.0}
+
+
+def _novel_local_dir():
+    d = os.path.join(DATA_DIR, "novelzips")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _novel_local_index_path():
+    return os.path.join(DATA_DIR, "zipmeta", "novel_local.json")
+
+
+def _novel_local_map():
+    try:
+        with open(_novel_local_index_path(), encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return {}
+
+
+def _novel_local_save(m):
+    os.makedirs(os.path.dirname(_novel_local_index_path()), exist_ok=True)
+    with open(_novel_local_index_path(), "w", encoding="utf-8") as fh:
+        json.dump(m, fh, ensure_ascii=False)
+
+
+def _novel_local_status():
+    try:
+        zips = _odzip_index(ODZIP_DIRS["novels"])["zips"]
+    except Exception:
+        zips = []
+    m = _novel_local_map()
+    local = 0
+    nbytes = 0
+    for z in zips:
+        e = m.get(z["path"]) or {}
+        f = e.get("file") or ""
+        if f and os.path.isfile(f) and os.path.getsize(f) == z["size"]:
+            local += 1
+            nbytes += z["size"]
+    return {"ok": True, "total": len(zips), "local": local,
+            "bytes": nbytes, "busy": _NOVEL_SYNC_BUSY["busy"],
+            "export_last": _NOVEL_EXPORT_STATE["last"]}
+
+
+def _novel_local_sync():
+    # Disabled 2026-12-10: novel zips live on hwd obs-gw (disposable
+    # copies, OD is source); do not re-download the local mirror.
+    return
+    if _NOVEL_SYNC_BUSY["busy"]:
+        return
+    _NOVEL_SYNC_BUSY["busy"] = True
+    try:
+        zips = _odzip_index(ODZIP_DIRS["novels"])["zips"]
+        m = _novel_local_map()
+        want = {z["path"] for z in zips}
+        for path in list(m.keys()):
+            if path not in want:
+                f = (m.pop(path) or {}).get("file") or ""
+                if f and os.path.isfile(f):
+                    os.remove(f)
+        for z in zips:
+            path = z["path"]
+            size = z["size"]
+            local = os.path.join(_novel_local_dir(),
+                                 _zip_key(path) + ".zip")
+            e = m.get(path) or {}
+            if (os.path.isfile(local) and size
+                    and os.path.getsize(local) == size
+                    and e.get("sha256")):
+                continue
+            part = local + ".part"
+            resp = _od_fetch(path, "bytes=0-%d" % (size - 1),
+                             timeout=900)
+            h = hashlib.sha256()
+            try:
+                with open(part, "wb") as fh:
+                    while True:
+                        chunk = resp.read(262144)
+                        if not chunk:
+                            break
+                        h.update(chunk)
+                        fh.write(chunk)
+            finally:
+                resp.close()
+            if size and os.path.getsize(part) != size:
+                os.remove(part)
+                continue
+            os.replace(part, local)
+            m[path] = {"file": local, "size": size,
+                       "sha256": h.hexdigest(), "synced_at": time.time()}
+            _novel_local_save(m)
+            time.sleep(0.2)
+        _novel_local_save(m)
+    finally:
+        _NOVEL_SYNC_BUSY["busy"] = False
+        _novel_probe_async()
+
+
+def _novel_local_sync_async():
+    if not _NOVEL_SYNC_BUSY["busy"]:
+        threading.Thread(target=_novel_local_sync, daemon=True).start()
+
+
+
+
+_NOVEL_PROBE_STATE = {"busy": False, "probed": 0, "total": 0,
+                      "fallback": 0, "issues": 0, "done": False}
+
+
+def _novel_probe_path():
+    return os.path.join(DATA_DIR, "zipmeta", "novel_probe.json")
+
+
+def _novel_probe_load():
+    try:
+        with open(_novel_probe_path(), encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return {"probed": {}}
+
+
+def _novel_probe_save(d):
+    os.makedirs(os.path.dirname(_novel_probe_path()), exist_ok=True)
+    with open(_novel_probe_path(), "w", encoding="utf-8") as fh:
+        json.dump(d, fh, ensure_ascii=False)
+
+
+def _novel_probe_one(zid):
+    meta, member = _zip_member(zid)
+    if member is None:
+        return {"issues": ["no_member"]}
+    if member["size"] > 96 * 1024 * 1024:
+        return {"issues": ["oversize"]}
+    raw, _m = _imgbatch_member_bytes(zid)
+    if raw is None:
+        return {"issues": ["read_fail"]}
+    text, enc = _decode_txt(raw)
+    h = _novel_zip_hash(zid)
+    _store_novel_meta(h, text, enc, defer_ai=True)
+    issues = []
+    mech = 0
+    nch = 0
+    with _db() as conn:
+        row = conn.execute(
+            "SELECT chapters, split_stats FROM novel_meta WHERE hash = ?",
+            (h,)).fetchone()
+    if row is not None:
+        nch = len(json.loads(row["chapters"] or "[]"))
+        mech = (json.loads(row["split_stats"] or "{}")
+                .get("mechanical") or 0)
+    if mech:
+        issues.append("fallback")
+    if nch < 3 and len(text) > 50000:
+        issues.append("few_chapters")
+    if text and text.count("�") / len(text) > 0.001:
+        issues.append("encoding")
+    return {"enc": enc, "ch": nch, "issues": issues}
+
+
+def _novel_probe_run():
+    if _NOVEL_PROBE_STATE["busy"]:
+        return
+    _NOVEL_PROBE_STATE["busy"] = True
+    _NOVEL_PROBE_STATE["done"] = False
+    try:
+        report = _novel_probe_load()
+        probed = report.setdefault("probed", {})
+        while True:
+            status = _novel_local_status()
+            _NOVEL_PROBE_STATE["total"] = status["total"]
+            todo = []
+            for path in _novel_local_map():
+                try:
+                    members = _odzip_members(path, "novels")
+                except Exception:
+                    continue
+                deleted = _novel_deleted()
+                for m in members:
+                    if m["zid"] not in probed \
+                            and m["zid"] not in deleted:
+                        todo.append(m["zid"])
+            for zid in todo:
+                try:
+                    probed[zid] = _novel_probe_one(zid)
+                except Exception:
+                    probed[zid] = {"issues": ["probe_error"]}
+                _NOVEL_PROBE_STATE["probed"] = len(probed)
+                _novel_probe_save(report)
+                time.sleep(0.05)
+            _NOVEL_PROBE_STATE["fallback"] = sum(
+                1 for v in probed.values()
+                if "fallback" in (v.get("issues") or []))
+            _NOVEL_PROBE_STATE["issues"] = sum(
+                1 for v in probed.values() if v.get("issues"))
+            if status["local"] >= status["total"] and not todo:
+                break
+            if not todo:
+                time.sleep(15)
+        report["updated_at"] = time.time()
+        _novel_probe_save(report)
+        _NOVEL_PROBE_STATE["done"] = True
+        _novel_state_mark_dirty()
+    finally:
+        _NOVEL_PROBE_STATE["busy"] = False
+
+
+def _novel_probe_async():
+    if not _NOVEL_PROBE_STATE["busy"]:
+        threading.Thread(target=_novel_probe_run, daemon=True).start()
+
+
+def _novel_state_export():
+    _novel_zip_table()
+    with _db() as conn:
+        rows = conn.execute(
+            "SELECT zid, title, chapter, offset, percent, star, "
+            "updated_at FROM novel_zip_read").fetchall()
+        metas = conn.execute(
+            "SELECT hash, encoding, char_count, chapters FROM novel_meta "
+            "WHERE hash LIKE 'odzip-%'").fetchall()
+    payload = {
+        "exported_at": time.time(),
+        "rows": [{"zid": r["zid"], "title": r["title"],
+                  "chapter": r["chapter"], "offset": r["offset"],
+                  "percent": r["percent"], "star": r["star"],
+                  "updated_at": r["updated_at"]} for r in rows],
+        "meta": {r["hash"]: {"encoding": r["encoding"],
+                             "char_count": r["char_count"],
+                             "chapters": json.loads(r["chapters"] or "[]")}
+                 for r in metas},
+    }
+    tmp = os.path.join(DATA_DIR, "zipmeta", "reading-state.json")
+    os.makedirs(os.path.dirname(tmp), exist_ok=True)
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, ensure_ascii=False)
+    ALIST.upload_file(tmp, "小说/reading-state.json")
+    _NOVEL_EXPORT_STATE["last"] = time.time()
+    return {"ok": True, "rows": len(rows),
+            "bytes": os.path.getsize(tmp)}
+
+
+def _novel_state_mark_dirty():
+    _NOVEL_EXPORT_STATE["dirty"] = True
+    if _NOVEL_EXPORT_STATE["busy"]:
+        return
+    _NOVEL_EXPORT_STATE["busy"] = True
+
+    def _run():
+        try:
+            while _NOVEL_EXPORT_STATE["dirty"]:
+                _NOVEL_EXPORT_STATE["dirty"] = False
+                time.sleep(60)
+                try:
+                    _novel_state_export()
+                except Exception:
+                    pass
+        finally:
+            _NOVEL_EXPORT_STATE["busy"] = False
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
+# ---- novel direct layer: hwd obs-gw holds disposable zip copies ----
+# shoc stays control plane (catalog/offsets/progress); browser fetches
+# the whole member txt from hwd via a short-ttl share link signed here.
+# Main obs token lives only in DATA_DIR/obs_token.txt (0600).
+_OBS_BASE = "https://139.9.100.221:9443"
+_OBS_SHARE_CACHE = {}
+
+
+def _obs_token():
+    try:
+        with open(os.path.join(DATA_DIR, "obs_token.txt"),
+                  encoding="utf-8") as fh:
+            return fh.read().strip()
+    except Exception:
+        return ""
+
+
+def _novel_obs_map():
+    try:
+        with open(os.path.join(DATA_DIR, "zipmeta", "novel_obs.json"),
+                  encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return {}
+
+
+def _novel_direct(zid):
+    """Share-link URL for whole-book direct fetch, or None."""
+    meta, member = _zip_member(zid)
+    if member is None:
+        return None
+    obs = _novel_obs_map().get(meta["path"]) or {}
+    key = obs.get("obs_key") or ""
+    tok = _obs_token()
+    if not key or not tok:
+        return None
+    now = time.time()
+    cached = _OBS_SHARE_CACHE.get(key)
+    if not cached or cached[1] < now + 300:
+        try:
+            j = _obs_post_json("/api/share-link",
+                               {"path": key, "ttl": 3600})
+            cached = (j["url"], float(j.get("expires") or now + 3600))
+            _OBS_SHARE_CACHE[key] = cached
+        except Exception:
+            return None
+    url = cached[0]
+    if url.startswith("/"):
+        url = _OBS_BASE + url
+    sep = "&" if "?" in url else "?"
+    return {"url": url + sep + "zip=entry&name="
+            + urllib.parse.quote(member["name"]),
+            "zip_url": url, "lhoff": member["lhoff"],
+            "method": member["method"], "zsize": obs.get("size") or 0,
+            "size": member["size"], "csize": member.get("csize") or 0}
+
+
+_OBS_CONN = {"conn": None}
+_OBS_CONN_LOCK = threading.Lock()
+
+
+def _obs_conn():
+    conn = _OBS_CONN["conn"]
+    if conn is None:
+        conn = http.client.HTTPSConnection(
+            "139.9.100.221", 9443, timeout=60)
+        _OBS_CONN["conn"] = conn
+    return conn
+
+
+def _obs_drop_conn():
+    try:
+        _OBS_CONN["conn"].close()
+    except Exception:
+        pass
+    _OBS_CONN["conn"] = None
+
+
+def _obs_post_json(path, payload):
+    tok = _obs_token()
+    body = json.dumps(payload).encode()
+    with _OBS_CONN_LOCK:
+        for attempt in (0, 1):
+            try:
+                conn = _obs_conn()
+                conn.request("POST", path, body=body, headers={
+                    "Authorization": "Bearer " + tok,
+                    "Content-Type": "application/json"})
+                resp = conn.getresponse()
+                data = resp.read()
+                if resp.status != 200:
+                    raise ValueError("obs post %s" % resp.status)
+                return json.loads(data)
+            except Exception:
+                _obs_drop_conn()
+                if attempt:
+                    raise
+
+
+def _obs_range_chunks(key, start, end, query="", use_range=True):
+    """Yield bytes of an obs file range over a reused HTTPS
+    connection. zip=entry is never used server-side: it ignores
+    Range and returns the whole decompressed member through the
+    hwd 2Mbps uplink (measured 15-41s for a 3.5MB book), while
+    file Range serves the compressed segment directly."""
+    tok = _obs_token()
+    if not tok:
+        raise ValueError("obs token missing")
+    path = "/files/" + urllib.parse.quote(key) + query
+    with _OBS_CONN_LOCK:
+        conn = None
+        for attempt in (0, 1):
+            try:
+                conn = _obs_conn()
+                headers = {"Authorization": "Bearer " + tok}
+                if use_range:
+                    headers["Range"] = "bytes=%d-%d" % (start, end)
+                conn.request("GET", path, headers=headers)
+                resp = conn.getresponse()
+                break
+            except Exception:
+                _obs_drop_conn()
+                conn = None
+                if attempt:
+                    raise
+        if resp.status not in (200, 206):
+            resp.read()
+            raise ValueError("obs range %s" % resp.status)
+        done = False
+        try:
+            while True:
+                chunk = resp.read(16384)
+                if not chunk:
+                    done = True
+                    break
+                yield chunk
+        finally:
+            if not done:
+                # Partial read: drop the connection rather than
+                # draining megabytes nobody needs.
+                _obs_drop_conn()
+
+
+def _obs_member_text_prefix(meta, member, need_chars, encoding):
+    """Decoded text of a zip member up to need_chars, fetched as
+    a compressed file Range from obs and inflated locally,
+    stopping as soon as the chapter end is covered. Returns
+    None when the obs copy is unavailable."""
+    obs = _novel_obs_map().get(meta["path"]) or {}
+    key = obs.get("obs_key") or ""
+    if not key or member["method"] not in (0, 8):
+        return None
+    start = member["lhoff"]
+    end = start + 30 + 65536 + member["csize"]
+    if obs.get("size"):
+        end = min(end, obs["size"] - 1)
+    buf = b""
+    header = None
+    decomp = (zlib.decompressobj(-zlib.MAX_WBITS)
+              if member["method"] == 8 else None)
+    decoder = codecs.getincrementaldecoder(
+        encoding or "utf-8")(errors="replace")
+    text = ""
+    fed = 0
+    for chunk in _obs_range_chunks(key, start, end):
+        if header is None:
+            buf += chunk
+            if len(buf) < 30:
+                continue
+            nlen, elen = struct.unpack_from("<HH", buf, 26)
+            header = 30 + nlen + elen
+            chunk = buf[header:]
+            buf = b""
+            if not chunk:
+                continue
+        fed += len(chunk)
+        if fed > member["csize"]:
+            chunk = chunk[:len(chunk) - (fed - member["csize"])]
+        raw = decomp.decompress(chunk) if decomp else chunk
+        if raw:
+            text += decoder.decode(raw)
+            if text.startswith("\ufeff"):
+                text = text[1:]
+            if len(text) >= need_chars:
+                return text
+        if fed >= member["csize"]:
+            break
+    text += decoder.decode(b"", final=True)
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    return text
+
+
+_NOVEL_BYTEOFF = {"map": None, "mtime": None}
+_NOVEL_BYTEOFF_LOCK = threading.Lock()
+
+
+def _novel_byteoff_map():
+    path = os.path.join(DATA_DIR, "zipmeta", "novel_byteoff.json")
+    try:
+        mt = os.path.getmtime(path)
+    except OSError:
+        return {}
+    if _NOVEL_BYTEOFF["map"] is None or _NOVEL_BYTEOFF["mtime"] != mt:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                _NOVEL_BYTEOFF["map"] = json.load(fh)
+            _NOVEL_BYTEOFF["mtime"] = mt
+        except Exception:
+            return {}
+    return _NOVEL_BYTEOFF["map"]
+
+
+def _novel_compute_byteoff(zid):
+    """Chapter char offsets -> raw byte offsets, cached in
+    zipmeta/novel_byteoff.json (shoc metadata). Computed once
+    per book from the whole member; afterwards a chapter is a
+    single obs entry Range of a few KB. Returns list or None."""
+    h = _novel_zip_hash(zid)
+    meta = _novel_meta(h) or {}
+    spans = _novel_chapter_spans(meta)
+    if not spans:
+        return None
+    raw, member = _imgbatch_member_bytes(zid)
+    if raw is None:
+        return None
+    text, enc = _decode_txt(raw)
+    bom = 0
+    enc_name = enc
+    if raw.startswith(b"\xef\xbb\xbf"):
+        bom = 3
+    elif raw.startswith(b"\xff\xfe"):
+        bom, enc_name = 2, "utf-16-le"
+    elif raw.startswith(b"\xfe\xff"):
+        bom, enc_name = 2, "utf-16-be"
+    offsets = []
+    pos = 0
+    byte_pos = bom
+    for ch in spans:
+        byte_pos += len(text[pos:ch["o"]].encode(enc_name, "replace"))
+        offsets.append(byte_pos)
+        pos = ch["o"]
+    offsets.append(len(raw))
+    # Validate against raw slices; mojibake-repaired books fail
+    # here and stay on the prefix/whole-text path.
+    for i in {0, len(spans) // 2, len(spans) - 1}:
+        seg = raw[offsets[i]:offsets[i + 1]].decode(enc, "replace")
+        if seg != text[spans[i]["o"]:spans[i]["e"]]:
+            offsets = []
+            break
+    with _NOVEL_BYTEOFF_LOCK:
+        m = dict(_novel_byteoff_map())
+        m[zid] = offsets
+        path = os.path.join(DATA_DIR, "zipmeta", "novel_byteoff.json")
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(m, fh, ensure_ascii=False)
+        os.replace(tmp, path)
+        _NOVEL_BYTEOFF["map"] = m
+        _NOVEL_BYTEOFF["mtime"] = os.path.getmtime(path)
+    if h not in _NOVEL_TEXT_MEM:
+        _NOVEL_TEXT_MEM[h] = text
+        _NOVEL_TEXT_MEM_ORDER.append(h)
+        while len(_NOVEL_TEXT_MEM_ORDER) > 2:
+            old = _NOVEL_TEXT_MEM_ORDER.pop(0)
+            _NOVEL_TEXT_MEM.pop(old, None)
+    return offsets or None
+
+
+def _novel_chapter_slice(zid, idx):
+    """(title, chapter_text). Fast paths, in order: decoded-text
+    memory cache; obs entry Range by cached byte offsets (only
+    the chapter crosses the wire); compressed-prefix inflate for
+    early chapters; whole member once (also builds byte offsets
+    for every later jump)."""
+    h = _novel_zip_hash(zid)
+    meta = _novel_meta(h) or {}
+    spans = _novel_chapter_spans(meta)
+    if not spans or idx < 0 or idx >= len(spans):
+        return None
+    ch = spans[idx]
+    if h in _NOVEL_TEXT_MEM:
+        return ch["t"], _NOVEL_TEXT_MEM[h][ch["o"]:ch["e"]]
+    try:
+        zmeta, member = _zip_member(zid)
+        obs = _novel_obs_map().get(zmeta["path"]) or {}
+        if obs.get("obs_key") and member is not None:
+            query = ("?zip=entry&name="
+                     + urllib.parse.quote(member["name"])
+                     + "&coff=%d&clen=%d&enc=%s" % (
+                         ch["o"], ch["e"] - ch["o"],
+                         urllib.parse.quote(
+                             meta.get("encoding") or "utf-8")))
+            seg = b"".join(_obs_range_chunks(
+                obs["obs_key"], 0, 0, query,
+                use_range=False)).decode("utf-8", "replace")
+            title = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]", "",
+                           ch["t"] or "")
+            window = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]", "",
+                            seg[:len(title) + 24])
+            if seg and (len(seg) == ch["e"] - ch["o"]
+                        or not title or title[:10] in window):
+                return ch["t"], seg
+    except Exception:
+        pass
+    offsets = _novel_byteoff_map().get(zid)
+    if offsets and len(offsets) == len(spans) + 1:
+        try:
+            zmeta, member = _zip_member(zid)
+            obs = _novel_obs_map().get(zmeta["path"]) or {}
+            if obs.get("obs_key") and member is not None:
+                query = ("?zip=entry&name="
+                         + urllib.parse.quote(member["name"]))
+                raw = b"".join(_obs_range_chunks(
+                    obs["obs_key"], offsets[idx],
+                    offsets[idx + 1] - 1, query))
+                seg = raw.decode(meta.get("encoding") or "utf-8",
+                                 "replace")
+                title = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]", "",
+                               ch["t"] or "")
+                window = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]", "",
+                                seg[:len(title) + 24])
+                if not title or title[:10] in window:
+                    return ch["t"], seg
+        except Exception:
+            pass
+    if offsets is None and ch["e"] <= 300000:
+        try:
+            zmeta, member = _zip_member(zid)
+            if member is not None:
+                text = _obs_member_text_prefix(
+                    zmeta, member, ch["e"], meta.get("encoding"))
+                if text is not None and len(text) >= ch["e"]:
+                    title = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]", "",
+                                   ch["t"] or "")
+                    window = re.sub(
+                        r"[^0-9A-Za-z\u4e00-\u9fff]", "",
+                        text[ch["o"]:ch["o"] + len(title) + 24])
+                    if not title or title[:10] in window:
+                        return ch["t"], text[ch["o"]:ch["e"]]
+        except Exception:
+            pass
+    if offsets is None:
+        try:
+            _novel_compute_byteoff(zid)
+        except Exception:
+            pass
+        if h in _NOVEL_TEXT_MEM:
+            return ch["t"], _NOVEL_TEXT_MEM[h][ch["o"]:ch["e"]]
+    text, _h = _novel_zip_text(zid)
+    return ch["t"], text[ch["o"]:ch["e"]]
+
+
+
+def _novel_openings_path():
+    return os.path.join(DATA_DIR, "zipmeta", "novel_openings.json")
+
+
+def _novel_openings():
+    return _json_map("novel_openings.json")
+
+
+def _novel_opening_pack_key(zid):
+    """(pack_path, pack_size) for cache invalidation. Falls back
+    to the zip key with size 0 when the obs map is unavailable."""
+    key = zid.split(":", 1)[0]
+    for p, obs in (_novel_obs_map() or {}).items():
+        if _zip_key(p) == key:
+            return (p, obs.get("size") or 0)
+    return (key, 0)
+
+
+def _novel_opening_clean(text, ch_title=""):
+    lines = [ln.strip() for ln in (text or "").splitlines()]
+    lines = [ln for ln in lines if ln]
+    if lines and ch_title:
+        t = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]", "", ch_title)
+        w = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]", "", lines[0])
+        if t and (w == t or t.startswith(w) or w.startswith(t[:10])):
+            lines = lines[1:]
+    return "\n".join(lines)[:NOVEL_OPENING_CHARS]
+
+
+def _novel_openings_for(zids):
+    """{zid: opening_text} for a page of books. Cached entries
+    are returned as-is; missing ones are generated from the
+    chapter-0 obs slice (one range read each, 6 in parallel)
+    and saved in a single write."""
+    cur = _novel_openings()
+    out = {}
+    missing = []
+    for zid in zids:
+        rec = cur.get(zid) or {}
+        pack = _novel_opening_pack_key(zid)
+        if rec.get("text") and pack and rec.get("pack") == pack[0] \
+                and rec.get("psize") == pack[1]:
+            out[zid] = rec["text"]
+        else:
+            missing.append((zid, pack, rec.get("text") or ""))
+    if missing:
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _gen(item):
+            zid, pack, old = item
+            try:
+                got = _novel_chapter_slice(zid, 0)
+            except Exception:
+                got = None
+            if got and got[1]:
+                text = _novel_opening_clean(got[1], got[0])
+                if text:
+                    return zid, pack, text
+            return zid, pack, old
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            results = list(ex.map(_gen, missing))
+        dirty = {}
+        for zid, pack, text in results:
+            if text:
+                out[zid] = text
+                if pack:
+                    dirty[zid] = {"text": text, "pack": pack[0],
+                                  "psize": pack[1],
+                                  "ts": int(time.time())}
+        if dirty:
+            try:
+                path = _novel_openings_path()
+                data = dict(cur) if isinstance(cur, dict) else {}
+                data.update(dirty)
+                tmp = path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(data, f, ensure_ascii=False)
+                os.replace(tmp, path)
+            except Exception:
+                pass
+    return out
+
+
+def _novel_opening_text(zid):
+    return _novel_openings_for([zid]).get(zid) or ""
+
+
+def _novel_zip_info(zid):
+    h = _novel_zip_hash(zid)
+    meta = _novel_meta(h) or {}
+    text = ""
+    if not meta.get("chapters"):
+        text, h = _novel_zip_text(zid)
+        meta = _novel_meta(h) or {}
+    _meta, member = _zip_member(zid)
+    title = (member or {}).get("name", "").rsplit("/", 1)[-1]
+    for ext in (".txt", ".md"):
+        if title.lower().endswith(ext):
+            title = title[: -len(ext)]
+    std = _novel_titles().get(zid) or {}
+    if std.get("title"):
+        title = std["title"]
+    _novel_zip_table()
+    with _db() as conn:
+        rd = conn.execute(
+            "SELECT chapter, offset, percent, star FROM novel_zip_read "
+            "WHERE zid = ?", (zid,)).fetchone()
+    return {"ok": True, "zid": zid, "title": title,
+            "encoding": meta.get("encoding") or "",
+            "char_count": meta.get("char_count") or len(text),
+            "chapters": _novel_chapter_spans(meta),
+            "direct": _novel_direct(zid),
+            "read": ({"chapter": rd["chapter"], "offset": rd["offset"],
+                      "percent": rd["percent"], "star": rd["star"]}
+                     if rd else None)}
+
+
+# ---- OD image random batch + star archive ----
+IMGBATCH_TARGET_ITEMS = 240
+IMGBATCH_MAX_ZIPS = 3
+IMGBATCH_MAX_TOTAL = 1200 * 1024 * 1024
+STAR_PACK_COUNT = 50
+STAR_PACK_AGE = 7 * 86400
+STAR_PACK_DIR = "图片/收藏精选"
+_imgbatch_busy = {"busy": False}
+_star_busy = {"busy": False}
+
+
+def _imgbatch_path():
+    return os.path.join(DATA_DIR, "zipmeta", "imgbatch.json")
+
+
+def _imgbatch():
+    try:
+        with open(_imgbatch_path(), encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def _imgbatch_save(batch):
+    os.makedirs(os.path.dirname(_imgbatch_path()), exist_ok=True)
+    with open(_imgbatch_path(), "w", encoding="utf-8") as f:
+        json.dump(batch, f, ensure_ascii=False)
+
+
+def _imgbatch_download(path, size):
+    local = os.path.join(_zip_cache_dir(), "img-" + _zip_key(path) + ".zip")
+    if os.path.isfile(local) and size and os.path.getsize(local) == size:
+        return local
+    part = local + ".part"
+    resp = _od_fetch(path, "bytes=0-%d" % (size - 1), timeout=900)
+    try:
+        with open(part, "wb") as f:
+            while True:
+                chunk = resp.read(262144)
+                if not chunk:
+                    break
+                f.write(chunk)
+    finally:
+        resp.close()
+    if size and os.path.getsize(part) != size:
+        raise ValueError("下载大小不一致: " + path)
+    os.replace(part, local)
+    return local
+
+
+def _imgbatch_build():
+    if _imgbatch_busy["busy"]:
+        return
+    _imgbatch_busy["busy"] = True
+    try:
+        old = _imgbatch() or {}
+        history = list(old.get("history") or [])
+        idx = _odzip_index(ODZIP_DIRS["images"])
+        cands = [z for z in idx["zips"]
+                 if 0 < (z.get("size") or 0) <= ZIP_PICK_MAX
+                 and z["path"] not in history[-12:]]
+        if not cands:
+            cands = [z for z in idx["zips"] if 0 < (z.get("size") or 0) <= ZIP_PICK_MAX]
+            history = []
+        exts = ODZIP_EXTS["images"]
+        scored = []
+        for z in cands:
+            try:
+                meta = _zip_meta(z["path"])
+            except Exception:
+                continue
+            key = _zip_key(z["path"])
+            members = []
+            for i, m in enumerate(meta["members"]):
+                ext = m["name"].rsplit(".", 1)[-1].lower() if "." in m["name"] else ""
+                if ext in exts:
+                    members.append({"zid": "%s:%d" % (key, i),
+                                    "title": m["name"].rsplit("/", 1)[-1],
+                                    "zip": z["path"].rsplit("/", 1)[-1]})
+            if not members:
+                continue
+            names = [mm["title"] for mm in members]
+            seq = sum(1 for n in names
+                      if re.search(r"[-_ ]\d{2,4}\.(jpe?g|png|webp)$", n, re.I))
+            stems = {}
+            for n in names:
+                stem = re.sub(r"[-_ ]?\d+\.[^.]+$", "", n)
+                stems[stem] = stems.get(stem, 0) + 1
+            dup = (max(stems.values()) / len(names)) if stems else 0
+            shot_like = 1 if (seq / len(names) > 0.5 or dup > 0.5) else 0
+            scored.append((shot_like, z["size"], random.random(), z, members))
+        scored.sort(key=lambda t: (t[0], t[1], t[2]))
+        # One ZIP at a time, members in order. The queue head from
+        # the previous build (already pre-downloaded) goes first.
+        queue_old = list(old.get("queue") or [])
+        chosen = None
+        for _shot, _sz, _r, z, members in scored:
+            if z["path"] in queue_old:
+                chosen = (z, members)
+                break
+        if chosen is None and scored:
+            chosen = (scored[0][3], scored[0][4])
+        if chosen is None:
+            return
+        z, items = chosen
+        queue = [t[3]["path"] for t in scored if t[3]["path"] != z["path"]][:5]
+        local_map = {z["path"]: _imgbatch_download(z["path"], z["size"])}
+        for path, local in (old.get("local") or {}).items():
+            if path not in local_map and path not in queue:
+                try:
+                    os.unlink(local)
+                except OSError:
+                    pass
+            elif path in queue:
+                local_map[path] = local
+        _imgbatch_save({
+            "zips": [z["path"]],
+            "local": local_map,
+            "items": items,
+            "queue": queue,
+            "picked_at": time.time(),
+            "history": (history + [z["path"]])[-12:],
+        })
+        # Pre-download the next ZIP so rotation is seamless.
+        def _preload():
+            try:
+                b = _imgbatch() or {}
+                q = b.get("queue") or []
+                if not q:
+                    return
+                nxt = q[0]
+                loc = b.get("local") or {}
+                if nxt in loc and os.path.isfile(loc[nxt]):
+                    return
+                size = 0
+                for t in scored:
+                    if t[3]["path"] == nxt:
+                        size = t[3]["size"]
+                        break
+                loc[nxt] = _imgbatch_download(nxt, size)
+                b["local"] = loc
+                _imgbatch_save(b)
+            except Exception:
+                pass
+        threading.Thread(target=_preload, daemon=True).start()
+    except Exception:
+        pass
+    finally:
+        _imgbatch_busy["busy"] = False
+
+
+_prewarm_busy = {"busy": False}
+
+
+def _imgbatch_prewarm():
+    if _prewarm_busy["busy"]:
+        return
+    _prewarm_busy["busy"] = True
+    try:
+        batch = _imgbatch() or {}
+        for it in batch.get("items") or []:
+            try:
+                _odzip_thumb(it["zid"])
+            except Exception:
+                pass
+    finally:
+        _prewarm_busy["busy"] = False
+
+
+def _imgbatch_ensure_async():
+    batch = _imgbatch()
+    if (not batch or not batch.get("items")) and not _imgbatch_busy["busy"]:
+        threading.Thread(target=_imgbatch_build, daemon=True).start()
+
+
+def _imgbatch_member_bytes(zid):
+    meta, member = _zip_member(zid)
+    if member is None:
+        return None, None
+    obs = _novel_obs_map().get(meta["path"]) or {}
+    if obs.get("obs_key") and _obs_token() and member["method"] in (0, 8):
+        try:
+            start = member["lhoff"]
+            end = start + 30 + 65536 + member["csize"]
+            if obs.get("size"):
+                end = min(end, obs["size"] - 1)
+            buf = b""
+            header = None
+            decomp = (zlib.decompressobj(-zlib.MAX_WBITS)
+                      if member["method"] == 8 else None)
+            out = []
+            fed = 0
+            for chunk in _obs_range_chunks(obs["obs_key"], start, end):
+                if header is None:
+                    buf += chunk
+                    if len(buf) < 30:
+                        continue
+                    nlen, elen = struct.unpack_from("<HH", buf, 26)
+                    header = 30 + nlen + elen
+                    chunk = buf[header:]
+                    buf = b""
+                    if not chunk:
+                        continue
+                fed += len(chunk)
+                if fed > member["csize"]:
+                    chunk = chunk[:len(chunk) - (fed - member["csize"])]
+                out.append(decomp.decompress(chunk) if decomp else chunk)
+                if fed >= member["csize"]:
+                    break
+            data = b"".join(out)
+            if len(data) == member["size"]:
+                return data, member
+        except Exception:
+            pass
+    local = _zip_local_file(meta["path"])
+    if local:
+        return b"".join(_zip_stream_local(local, member, 0, member["size"] - 1)), member
+    n = member["size"]
+    if member["method"] == 0:
+        doff = _zip_data_offset(meta["path"], member)
+        return _zip_read(meta["path"], doff, doff + n - 1), member
+    return b"".join(_zip_inflate_stream(meta["path"], member, 0, n - 1)), member
+
+
+def _star_dir():
+    d = os.path.join(DATA_DIR, "star_staging")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _star_table():
+    with _db() as conn:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS star_archive ("
+            "zid TEXT PRIMARY KEY, staged_at REAL DEFAULT 0, "
+            "archived_at REAL DEFAULT 0, pack TEXT DEFAULT '')")
+
+
+def _star_stage(zid):
+    def work():
+        try:
+            _star_table()
+            data, member = _imgbatch_member_bytes(zid)
+            if data is None:
+                return
+            ext = member["name"].rsplit(".", 1)[-1].lower() if "." in member["name"] else "jpg"
+            path = os.path.join(_star_dir(), zid.replace(":", "_") + "." + ext)
+            with open(path, "wb") as f:
+                f.write(data)
+            with _db() as conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO star_archive(zid, staged_at, archived_at, pack) "
+                    "VALUES(?, ?, 0, '')", (zid, time.time()))
+            _star_pack_check()
+        except Exception:
+            pass
+    threading.Thread(target=work, daemon=True).start()
+
+
+def _star_unstage(zid):
+    _star_table()
+    with _db() as conn:
+        row = conn.execute(
+            "SELECT archived_at FROM star_archive WHERE zid = ?", (zid,)).fetchone()
+        if row and not row["archived_at"]:
+            conn.execute("DELETE FROM star_archive WHERE zid = ?", (zid,))
+    for name in os.listdir(_star_dir()):
+        if name.startswith(zid.replace(":", "_") + "."):
+            try:
+                os.unlink(os.path.join(_star_dir(), name))
+            except OSError:
+                pass
+
+
+def _star_pack_check(force=False):
+    if _star_busy["busy"]:
+        return False
+    _star_table()
+    with _db() as conn:
+        rows = conn.execute(
+            "SELECT zid, staged_at FROM star_archive WHERE archived_at = 0 "
+            "ORDER BY staged_at").fetchall()
+    pending = []
+    for r in rows:
+        prefix = r["zid"].replace(":", "_") + "."
+        for name in os.listdir(_star_dir()):
+            if name.startswith(prefix):
+                pending.append((r["zid"], r["staged_at"],
+                                os.path.join(_star_dir(), name), name))
+                break
+    if not pending:
+        return False
+    oldest = min(x[1] for x in pending)
+    if not force and len(pending) < STAR_PACK_COUNT and time.time() - oldest < STAR_PACK_AGE:
+        return False
+    _star_busy["busy"] = True
+    try:
+        import zipfile as _zf
+        name = time.strftime("star-%Y%m%d-%H%M%S.zip", time.localtime())
+        pack_path = os.path.join(_star_dir(), name)
+        with _zf.ZipFile(pack_path, "w", _zf.ZIP_DEFLATED) as zf:
+            for zid, _at, fpath, fname in pending:
+                zf.write(fpath, fname)
+        try:
+            ALIST.fs_mkdir(STAR_PACK_DIR)
+        except Exception:
+            pass
+        ALIST.upload_file(pack_path, STAR_PACK_DIR + "/" + name)
+        now = time.time()
+        with _db() as conn:
+            for zid, _at, _fp, _fn in pending:
+                conn.execute(
+                    "UPDATE star_archive SET archived_at = ?, pack = ? WHERE zid = ?",
+                    (now, name, zid))
+        for _zid, _at, fpath, _fn in pending:
+            try:
+                os.unlink(fpath)
+            except OSError:
+                pass
+        try:
+            os.unlink(pack_path)
+        except OSError:
+            pass
+        return True
+    except Exception:
+        return False
+    finally:
+        _star_busy["busy"] = False
+
+
+def _star_summary():
+    _star_table()
+    with _db() as conn:
+        total = conn.execute("SELECT COUNT(*) FROM star_archive").fetchone()[0]
+        pending = conn.execute(
+            "SELECT COUNT(*) FROM star_archive WHERE archived_at = 0").fetchone()[0]
+        row = conn.execute(
+            "SELECT pack FROM star_archive WHERE archived_at > 0 "
+            "ORDER BY archived_at DESC LIMIT 1").fetchone()
+    return {"stars": total, "pending": pending,
+            "last_pack": row["pack"] if row else ""}
+
+
+
+def _imgbatch_dims():
+    path = os.path.join(DATA_DIR, "zipmeta", "imgbatch_dims.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+def _imgbatch_ar(zid, dims):
+    if zid in dims:
+        return dims[zid]
+    thumb = os.path.join(THUMB_DIR, "odzip-" + zid.replace(":", "_") + ".jpg")
+    ar = 1.333
+    try:
+        from PIL import Image
+        with Image.open(thumb) as im:
+            if im.height:
+                ar = round(im.width / im.height, 3)
+    except Exception:
+        return ar
+    dims[zid] = ar
+    try:
+        path = os.path.join(DATA_DIR, "zipmeta", "imgbatch_dims.json")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(dims, f)
+    except Exception:
+        pass
+    return ar
+
+def _imgbatch_state():
+    _imgbatch_ensure_async()
+    if not _imgbatch_busy["busy"] and not _prewarm_busy["busy"]:
+        threading.Thread(target=_imgbatch_prewarm, daemon=True).start()
+    batch = _imgbatch() or {}
+    state = _zip_state_map()
+    dims = _imgbatch_dims()
+    items = []
+    unseen = 0
+    for it in batch.get("items") or []:
+        st = state.get(it["zid"]) or {}
+        seen = bool(st.get("seen_at"))
+        if not seen:
+            unseen += 1
+        items.append({"zid": it["zid"], "title": it["title"], "zip": it["zip"],
+                      "seen": seen, "star": st.get("mark") == 1,
+                      "ar": _imgbatch_ar(it["zid"], dims)})
+    _star_pack_check()
+    if items and unseen == 0 and not _imgbatch_busy["busy"]:
+        threading.Thread(target=_imgbatch_build, daemon=True).start()
+    return {"ok": True, "busy": _imgbatch_busy["busy"],
+            "zips": [z.rsplit("/", 1)[-1] for z in batch.get("zips") or []],
+            "items": items, "total": len(items), "unseen": unseen,
+            "star": _star_summary()}
+
+
+def _zip_member(zid):
+    key, _, idx = zid.partition(":")
+    batch = _zip_batch()
+    paths = list((batch or {}).get("zips") or [_zip_default_path()])
+    ib = _imgbatch() or {}
+    for p in ib.get("zips") or []:
+        if p not in paths:
+            paths.append(p)
+    try:
+        for z in _odzip_index(ODZIP_DIRS["novels"])["zips"]:
+            if z["path"] not in paths:
+                paths.append(z["path"])
+    except Exception:
+        pass
+    if not any(_zip_key(p) == key for p in paths):
+        for p in _odzip_all_paths():
+            if p not in paths:
+                paths.append(p)
+    for path in paths:
+        if _zip_key(path) != key:
+            continue
+        meta = _zip_meta(path)
+        i = int(idx)
+        if i < 0 or i >= len(meta["members"]):
+            return None, None
+        return meta, meta["members"][i]
+    return None, None
+
+
+def _zip_inflate_stream(path, member, start, end):
+    """Yield decompressed bytes [start, end] of a deflated member,
+    inflating sequentially from the member start."""
+    doff = _zip_data_offset(path, member)
+    cend = doff + member["csize"] - 1
+    resp = _od_fetch(path, "bytes=%d-%d" % (doff, cend), timeout=300)
+    decomp = zlib.decompressobj(-zlib.MAX_WBITS)
+    produced = 0
+    try:
+        while True:
+            chunk = resp.read(262144)
+            if not chunk:
+                break
+            out = decomp.decompress(chunk)
+            if not out:
+                continue
+            seg_start = produced
+            produced += len(out)
+            if produced <= start:
+                continue
+            lo = max(0, start - seg_start)
+            hi = len(out) if end is None else min(len(out), end - seg_start + 1)
+            if hi > lo:
+                yield out[lo:hi]
+            if end is not None and produced > end:
+                break
+    finally:
+        resp.close()
 
 
 # -------------------------------------------------------------- pages
@@ -4572,70 +7833,105 @@ FEED_PAGE = r"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <title>刷视频 · 资源库</title>__BASE_TAG__
 <style>
 *{box-sizing:border-box}
-html,body{margin:0;height:100%;background:#000;color:#eee;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;overflow:hidden}
-a{color:#9ec1ff;text-decoration:none}
-#bar{position:fixed;top:0;left:0;right:0;z-index:20;display:flex;gap:6px;align-items:center;padding:calc(8px + env(safe-area-inset-top)) 10px 8px;background:rgba(10,10,12,.62);backdrop-filter:blur(8px);transition:transform .28s ease,opacity .28s ease}
-#bar .home{font-size:15px;padding:6px 4px;white-space:nowrap}
-#bar input{flex:1;min-width:0;background:#1c1e24;color:#eee;border:1px solid #34363e;border-radius:8px;padding:7px 9px;font-size:14px}
+html,body{margin:0;height:100%;background:#000;color:#fff;font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;overflow:hidden}
+a{color:#fff;text-decoration:none}
+#topbar{position:fixed;top:0;left:0;right:0;z-index:25;height:calc(52px + env(safe-area-inset-top));padding-top:env(safe-area-inset-top);display:flex;align-items:center;background:linear-gradient(rgba(0,0,0,.42),rgba(0,0,0,.12) 72%,transparent);pointer-events:none}
+#topbar .home{pointer-events:auto;width:44px;text-align:center;font-size:26px;line-height:1;text-shadow:0 1px 4px rgba(0,0,0,.7)}
+#topbar .tabs{flex:1;display:flex;justify-content:center;gap:22px;font-size:16px;color:rgba(255,255,255,.72);text-shadow:0 1px 4px rgba(0,0,0,.7)}
+#topbar .tabs b{color:#fff;font-weight:700;position:relative}
+#topbar .tabs b:after{content:"";position:absolute;left:50%;bottom:-7px;width:22px;height:3px;border-radius:2px;background:#fff;transform:translateX(-50%)}
+#topbar button.ico{pointer-events:auto;width:42px;height:42px;border:0;background:transparent;color:#fff;font-size:21px;cursor:pointer;text-shadow:0 1px 4px rgba(0,0,0,.7)}
+#searchrow{position:fixed;top:calc(52px + env(safe-area-inset-top));left:10px;right:10px;z-index:26;display:none;gap:8px;align-items:center}
+#searchrow.open{display:flex}
+#searchrow input{flex:1;min-width:0;background:rgba(20,20,24,.92);border:1px solid rgba(255,255,255,.28);border-radius:999px;padding:10px 15px;color:#fff;font-size:15px;outline:none}
+#searchrow button{flex:none;background:rgba(20,20,24,.92);border:1px solid rgba(255,255,255,.28);border-radius:999px;color:#fff;padding:9px 14px;font-size:14px;cursor:pointer}
+#bar{position:fixed;top:calc(104px + env(safe-area-inset-top));left:10px;right:10px;z-index:24;display:none;gap:6px;align-items:center;flex-wrap:wrap;padding:10px;background:rgba(10,10,12,.9);border:1px solid rgba(255,255,255,.14);border-radius:12px;backdrop-filter:blur(8px)}
+#bar.open{display:flex}
 #bar select{background:#1c1e24;color:#eee;border:1px solid #34363e;border-radius:8px;padding:7px 4px;font-size:14px}
-#bar button{background:#2f6fd0;color:#fff;border:0;border-radius:8px;padding:7px 12px;font-size:14px}
+#bar button{background:#fe2c55;color:#fff;border:0;border-radius:8px;padding:7px 12px;font-size:14px;cursor:pointer}
 #bar button.ico{background:#1c1e24;border:1px solid #34363e;padding:7px 9px;color:#eee}
-body.chrome-off #bar{transform:translateY(-110%);opacity:0;pointer-events:none}
-#peek{position:fixed;top:calc(8px + env(safe-area-inset-top));right:10px;z-index:21;width:40px;height:40px;border-radius:50%;background:rgba(20,20,26,.55);border:1px solid rgba(255,255,255,.22);color:#eee;font-size:19px;line-height:1;backdrop-filter:blur(6px);opacity:.55;transition:opacity .28s;cursor:pointer}
-body:not(.chrome-off) #peek{opacity:0;pointer-events:none}
-#feed{height:100vh;height:100dvh;overflow-y:auto;scroll-snap-type:y mandatory;scrollbar-width:none;background:#15151b}
-#feed::-webkit-scrollbar{display:none}
-.slide{height:100vh;height:100dvh;padding:13px 0;scroll-snap-align:start;scroll-snap-stop:always;position:relative;display:flex;align-items:center;justify-content:center;background:#15151b;overflow:hidden}
-.slide .bgimg{position:absolute;inset:13px 0;border-radius:14px;width:100%;height:100%;object-fit:cover;filter:blur(26px) brightness(.55);transform:scale(1.25)}
-.slide video{position:relative;width:100%;height:100%;background:transparent;border-radius:14px}
-.slide video.fit-cover{object-fit:cover}
-.slide video.fit-contain{object-fit:contain}
-.meta{position:absolute;left:0;right:76px;bottom:47px;padding:0 14px;pointer-events:none;z-index:5;text-shadow:0 1px 4px rgba(0,0,0,.8)}
-.meta .ttl{font-size:16px;font-weight:600;line-height:1.35;word-break:break-word;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;pointer-events:auto}
-.meta .ttl.open{display:block}
-.meta .sub{font-size:12.5px;color:#dfe2e8;margin-top:5px;line-height:1.5;word-break:break-all}
-.badge{display:inline-block;background:#2f6fd0;border-radius:4px;padding:0 5px;font-size:11px;color:#fff}
-.badge.gray{background:#4a4d55}
-.rail{position:absolute;right:10px;bottom:109px;z-index:6;display:flex;flex-direction:column;gap:14px;align-items:center}
-.rail button{width:46px;height:46px;border-radius:50%;border:1px solid rgba(255,255,255,.25);background:rgba(18,18,22,.55);color:#fff;font-size:19px;backdrop-filter:blur(6px);cursor:pointer}
-.rail button.on{background:#2f6fd0;border-color:#2f6fd0}
-.rail button.like.on{background:#e5484d;border-color:#e5484d}
-.rail button.dislike.on{background:#5a5b63;border-color:#5a5b63}
-.seenflag{display:inline-block;width:15px;color:rgba(255,255,255,.42);font-size:11px;vertical-align:2px;visibility:hidden}
-.seenflag.show{visibility:visible}
-.rail .lab{font-size:10.5px;color:#dfe2e8;text-align:center;margin-top:-10px;text-shadow:0 1px 3px rgba(0,0,0,.9)}
-.seek{position:absolute;left:0;right:0;bottom:13px;height:30px;z-index:7;touch-action:none;cursor:pointer}
-.seek .track{position:absolute;left:0;right:0;bottom:0;height:3px;background:rgba(255,255,255,.22);transition:height .15s}
-.seek .buf{position:absolute;left:0;bottom:0;height:100%;background:rgba(255,255,255,.35);width:0}
-.seek .fill{position:absolute;left:0;bottom:0;height:100%;background:#e8442e;width:0}
-.seek .knob{position:absolute;bottom:-5px;width:13px;height:13px;border-radius:50%;background:#e8442e;transform:translateX(-50%);display:none}
-.seek.scrub .track{height:8px}
-.seek.scrub .knob{display:block}
-.seek .tbub{position:absolute;bottom:22px;transform:translateX(-50%);background:rgba(12,12,16,.85);border-radius:6px;padding:4px 9px;font-size:13px;display:none;white-space:nowrap}
-.seek.scrub .tbub{display:block}
-.slide .flash{position:absolute;top:38%;left:0;right:0;text-align:center;font-size:17px;color:#fff;text-shadow:0 1px 6px rgba(0,0,0,.9);opacity:0;transition:opacity .18s;pointer-events:none;z-index:8}
-.flash.show{opacity:1}
-.boost{position:absolute;top:calc(52px + env(safe-area-inset-top));left:50%;transform:translateX(-50%);background:rgba(12,12,16,.8);border-radius:999px;padding:5px 14px;font-size:13px;display:none;z-index:8}
-.boost.show{display:block}
-.endcard{flex-direction:column;gap:14px;text-align:center;padding:20px;color:#c9ccd4;font-size:15px;line-height:1.7}
-.endcard button{background:#2f6fd0;color:#fff;border:0;border-radius:8px;padding:10px 18px;font-size:15px}
-#toast{position:fixed;left:50%;bottom:120px;transform:translateX(-50%);background:rgba(20,20,24,.9);padding:8px 16px;border-radius:999px;font-size:13.5px;display:none;z-index:30}
-@media(min-width:760px){#feed{max-width:540px;margin:0 auto}#bar{max-width:540px;left:50%;right:auto;transform:translateX(-50%);width:100%}body.chrome-off #bar{transform:translateX(-50%) translateY(-110%)}#peek{right:calc(50% - 260px)}}
+#bar .routeseg{display:flex;background:#1c1e24;border:1px solid #34363e;border-radius:8px;overflow:hidden}
+#bar .routeseg button{background:transparent;border:0;border-radius:0;color:#eee;padding:7px 10px;font-size:13px}
+#bar .routeseg button.on{background:#fe2c55;color:#fff}
+#feed{position:fixed;inset:0;overflow:hidden;background:#15151b;touch-action:none}
+.slide{position:absolute;left:0;right:0;top:12px;bottom:12px;background:#000;overflow:hidden;border-radius:16px;will-change:transform;visibility:hidden}
+.slide.on{visibility:visible}
+.bgimg{position:absolute;inset:-6%;background-size:cover;background-position:center;filter:blur(30px) brightness(.5) saturate(1.25);z-index:0}
+.slide video.fgvideo{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;z-index:1;background:transparent}
+.slide video.fgvideo.portrait{object-fit:cover}
+.actions{position:absolute;right:8px;bottom:calc(74px + env(safe-area-inset-bottom));z-index:5;display:flex;flex-direction:column;align-items:center;gap:18px}
+.avatar{width:48px;height:48px;border-radius:50%;background:linear-gradient(135deg,#fe2c55,#25f4ee);display:flex;align-items:center;justify-content:center;font-size:20px;font-weight:700;color:#fff;position:relative;border:2px solid #fff}
+.avatar .plus{position:absolute;bottom:-6px;left:50%;transform:translateX(-50%);width:18px;height:18px;border-radius:50%;background:#fe2c55;color:#fff;font-size:13px;line-height:18px;text-align:center}
+.act{display:flex;flex-direction:column;align-items:center;gap:3px;background:none;border:none;color:#fff;cursor:pointer;padding:0}
+.act svg{width:34px;height:34px;filter:drop-shadow(0 1px 3px rgba(0,0,0,.6))}
+.act .em{font-size:29px;line-height:34px;filter:drop-shadow(0 1px 3px rgba(0,0,0,.6))}
+.act span{font-size:12px;text-shadow:0 1px 3px rgba(0,0,0,.8)}
+.act.liked svg{fill:#fe2c55;stroke:#fe2c55}
+.act.dislike.on .em{filter:grayscale(1) brightness(1.4) drop-shadow(0 0 6px rgba(255,255,255,.5))}
+.act.mutebtn .em{font-size:22px;line-height:26px}
+.info{position:absolute;left:12px;right:76px;bottom:calc(34px + env(safe-area-inset-bottom));z-index:5}
+.info .user{font-size:17px;font-weight:700;text-shadow:0 1px 4px rgba(0,0,0,.85)}
+.info .seenflag{display:none;color:#4ade80;font-size:14px;margin-left:2px}
+.info .seenflag.show{display:inline}
+.info .cap{font-size:14px;line-height:1.45;margin-top:6px;text-shadow:0 1px 4px rgba(0,0,0,.85);word-break:break-word;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.info .music{display:flex;align-items:center;gap:6px;margin-top:9px;font-size:13px;text-shadow:0 1px 4px rgba(0,0,0,.85)}
+.info .music .disc{width:22px;height:22px;border-radius:50%;background:#222;border:2px solid #555;display:inline-flex;align-items:center;justify-content:center;font-size:11px;flex:none;animation:spin 6s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.info .music span:last-child{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.progress{position:absolute;left:0;right:0;bottom:0;height:26px;z-index:6;cursor:pointer;touch-action:none}
+.progress .track{position:absolute;left:0;right:0;bottom:0;height:2px;background:rgba(255,255,255,.25)}
+.progress .buf{position:absolute;left:0;right:0;bottom:0;height:2px;background:rgba(255,255,255,.45);transform-origin:left;transform:scaleX(0)}
+.progress .fill{position:absolute;left:0;right:0;bottom:0;height:2px;background:#fe2c55;transform-origin:left;transform:scaleX(0)}
+.progress .knob{position:absolute;bottom:-5px;width:12px;height:12px;border-radius:50%;background:#fe2c55;transform:translateX(-50%);display:none;box-shadow:0 0 0 2px rgba(255,255,255,.6)}
+.progress.dragging .knob{display:block}
+.progress.dragging .track,.progress.dragging .buf,.progress.dragging .fill{height:4px}
+.timebubble{position:absolute;left:50%;bottom:44px;transform:translateX(-50%);z-index:7;background:rgba(0,0,0,.65);border-radius:8px;padding:5px 10px;font-size:13px;display:none;font-variant-numeric:tabular-nums}
+.bigplay{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);z-index:4;width:72px;height:72px;border-radius:50%;background:rgba(0,0,0,.45);display:none;align-items:center;justify-content:center;pointer-events:none}
+.bigplay svg{width:34px;height:34px;fill:#fff}
+.heartpop{position:absolute;left:50%;top:42%;transform:translate(-50%,-50%) scale(0);z-index:7;pointer-events:none;transition:transform .18s ease}
+.heartpop.show{transform:translate(-50%,-50%) scale(1)}
+.heartpop svg{width:92px;height:92px;fill:#fe2c55;filter:drop-shadow(0 2px 10px rgba(0,0,0,.5))}
+.spinner{position:absolute;left:50%;top:50%;width:38px;height:38px;margin:-19px 0 0 -19px;border-radius:50%;border:3px solid rgba(255,255,255,.25);border-top-color:#fff;z-index:4;display:none;animation:spin .8s linear infinite;pointer-events:none}
+.slide.endcard{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;text-align:center;color:#c9ccd4;font-size:15px;line-height:1.7;padding:24px}
+.slide.endcard button{background:#fe2c55;color:#fff;border:0;border-radius:8px;padding:10px 18px;font-size:15px;cursor:pointer}
+#toast{position:fixed;left:50%;bottom:120px;transform:translateX(-50%);background:rgba(20,20,24,.9);padding:8px 16px;border-radius:999px;font-size:13.5px;display:none;z-index:30;white-space:nowrap}
+#loadpill{position:fixed;left:50%;bottom:calc(46px + env(safe-area-inset-bottom));transform:translateX(-50%);background:rgba(20,20,24,.82);padding:6px 12px;border-radius:999px;font-size:12.5px;display:none;z-index:29;white-space:nowrap}
+@media(min-width:760px){#feed{max-width:540px;margin:0 auto}#topbar,#searchrow,#bar{max-width:540px;left:50%;right:auto;transform:translateX(-50%);width:100%}#searchrow{width:calc(100% - 20px)}#bar{width:calc(100% - 20px)}}
 </style></head>
-<body class="chrome-off">
+<body>
+<div id="topbar">
+  <a class="home" href="./" title="返回资源库">‹</a>
+  <div class="tabs"><span>关注</span><b>推荐</b><span>朋友</span></div>
+  <button id="bsearch" class="ico" title="搜索">⌕</button>
+  <button id="gear" class="ico" title="筛选与设置">⚙</button>
+</div>
+<div id="searchrow">
+  <input id="q" type="search" placeholder="搜索标题 / 标签 / 来源" enterkeyhint="search">
+  <button id="qcancel" type="button">取消</button>
+</div>
 <div id="bar">
-  <a class="home" href="./">← 资源库</a>
-  <input id="q" type="search" placeholder="搜索标题 / 标签 / 来源">
-  <select id="mode"><option value="random">随机</option><option value="new">最新</option></select>
+  <select id="mode"><option value="random">随机起点</option><option value="new">最新</option></select>
+  <button id="randtoggle" type="button" title="随机顺序播放开关">随机顺序：开</button>
   <select id="seenf"><option value="unseen">未看</option><option value="all">全部</option><option value="seen">已看</option></select>
-  <select id="markf"><option value="">标记:全部</option><option value="liked">❤ 喜欢</option><option value="disliked">不喜欢</option></select><select id="libf">__LIB_OPTIONS__</select>
+  <select id="markf"><option value="">标记:全部</option><option value="liked">❤ 喜欢</option><option value="disliked">不喜欢</option></select>
+  <select id="srcf"><option value="vpsod">本地ZIP</option><option value="fav">收藏</option><option value="all">全部来源</option><option value="drive">视频库</option><option value="playnow">playnow</option></select>
+  <select id="libf">__LIB_OPTIONS__</select>
+  <div class="routeseg" id="routeseg" title="playnow 播放线路">
+    <button data-r="vps" type="button">VPS 转发</button>
+    <button data-r="smart" type="button">智能</button>
+    <button data-r="direct" type="button">直连</button>
+  </div>
+  <input id="zippath" placeholder="默认 ZIP 路径（vpsod 内）" aria-label="默认 ZIP 路径" autocomplete="off" spellcheck="false">
+  <button id="zipsave" type="button">设为默认ZIP</button>
+  <button id="ziplist" type="button">ZIP列表</button>
+  <button id="ziprefresh" type="button">刷新一批</button>
   <button id="go">筛选</button>
-  <button id="bsound" class="ico" title="声音">🔇</button>
   <button id="bdetail" class="ico" title="详情">⤢</button>
   <button id="bfull" class="ico" title="全屏">⛶</button>
 </div>
-<button id="peek" title="筛选与设置">⚙</button>
+<div id="ziplistbox" style="display:none;position:fixed;inset:0;z-index:60;background:#101319;overflow:auto;padding:14px"></div>
 <div id="feed"></div>
+<div id="loadpill">下一条加载中…</div>
 <div id="toast"></div>
 <script>
 "use strict";
@@ -4643,16 +7939,19 @@ const $=id=>document.getElementById(id);
 const feedEl=$("feed");
 let items=[],seed=Math.floor(Math.random()*1e9),offset=0,total=0,
     loading=false,done=false,endCardShown=false;
-let cur=-1,muted=true;
+let cur=-1;
+let muted=true;
+try{const _m=localStorage.getItem("vidlibFeedMuted");if(_m!==null)muted=_m!=="0";}catch(e){}
+function lsGet(k,d){try{const v=localStorage.getItem(k);return v===null?d:v;}catch(e){return d;}}
+function lsSet(k,v){try{localStorage.setItem(k,v);}catch(e){}}
 const blobs=new Map();let blobBytes=0;
 const inflight=new Map();
-const BLOB_BUDGET=80*1024*1024;
+const BLOB_BUDGET=160*1024*1024;
+const AHEAD=10;
 const CACHE_NAME="vidlib-feed-v1";
 let storeOK=("caches" in window);
-function manifest(){try{return JSON.parse(
-  localStorage.getItem("vidlibFeedCache")||"{}");}catch(e){return{};}}
-function saveManifest(m){try{
-  localStorage.setItem("vidlibFeedCache",JSON.stringify(m));}catch(e){}}
+function manifest(){try{return JSON.parse(localStorage.getItem("vidlibFeedCache")||"{}");}catch(e){return{};}}
+function saveManifest(m){try{localStorage.setItem("vidlibFeedCache",JSON.stringify(m));}catch(e){}}
 function regBlob(it,b){
   const u=URL.createObjectURL(b);
   if(!blobs.has(it.id))blobBytes+=it.size;
@@ -4660,42 +7959,7 @@ function regBlob(it,b){
   const m=manifest();
   m[it.id]={size:it.size,at:Date.now(),stream:it.stream};
   saveManifest(m);
-  evictIfNeeded();
   return u;}
-/* Policy (user-settled): under the budget NOTHING is evicted.
-   Only when over budget, evict in one batch - farthest from the
-   current slide first - down to 70% of the budget. */
-function evictIfNeeded(){
-  if(blobBytes<=BLOB_BUDGET)return;
-  const m=manifest();
-  const order=items.map((x,i)=>({id:x.id,d:Math.abs(i-cur)}))
-    .sort((a,b)=>b.d-a.d);
-  for(const o of order){
-    if(blobBytes<=BLOB_BUDGET*0.7)break;
-    if(cur>=0&&items[cur]&&o.id===items[cur].id)continue;
-    const it=items.find(x=>x.id===o.id);
-    const u=blobs.get(o.id);
-    if(u){URL.revokeObjectURL(u);blobs.delete(o.id);
-      if(it)blobBytes-=it.size;
-      const k=items.findIndex(x=>x.id===o.id);
-      const v=slideVideo(k);if(v)delete v.dataset.forId;}
-    if(m[o.id]){const st=m[o.id].stream;delete m[o.id];
-      if(storeOK)caches.open(CACHE_NAME)
-        .then(c=>c.delete(st)).catch(()=>{});}}
-  saveManifest(m);}
-async function pruneStore(){
-  const m=manifest();let tot=0;
-  for(const k in m)tot+=m[k].size;
-  if(tot<=BLOB_BUDGET)return;
-  let c=null;
-  if(storeOK)c=await caches.open(CACHE_NAME).catch(()=>null);
-  const keys=Object.keys(m).sort((a,b)=>m[a].at-m[b].at);
-  for(const k of keys){
-    if(tot<=BLOB_BUDGET*0.7)break;
-    tot-=m[k].size;
-    if(c)await c.delete(m[k].stream).catch(()=>{});
-    delete m[k];}
-  saveManifest(m);}
 function fetchShort(it){
   if(blobs.has(it.id))return Promise.resolve(blobs.get(it.id));
   if(inflight.has(it.id))return inflight.get(it.id);
@@ -4710,372 +7974,609 @@ function fetchShort(it){
     const b=await r.blob();
     if(storeOK){
       try{const c=await caches.open(CACHE_NAME);
-        await c.put(it.stream,new Response(b.slice(0),
-          {headers:{"Content-Type":b.type||"video/mp4"}}));
+        await c.put(it.stream,new Response(b.slice(0),{headers:{"Content-Type":b.type||"video/mp4"}}));
       }catch(e){}}
     return regBlob(it,b);})();
   inflight.set(it.id,p);
   p.catch(()=>{}).finally(()=>inflight.delete(it.id));
   return p;}
 const seenSent=new Set();
-let progTimer=null,wakeLock=null;
-
-function fmtDur(s){s=Math.max(0,Math.round(s||0));
-  const m=Math.floor(s/60);return m+":"+String(s%60).padStart(2,"0");}
-function fmtSize(b){return (b/1048576).toFixed(1)+" MiB";}
-function toast(t){const el=$("toast");el.textContent=t;
-  el.style.display="block";setTimeout(()=>el.style.display="none",1800);}
-async function jpost(u,obj){try{await fetch(u,{method:"POST",
-  headers:{"Content-Type":"application/json"},
-  body:JSON.stringify(obj)});}catch(e){}}
-
-/* ---------- sound + top-bar actions ---------- */
-/* Autoplay rules force videos to start muted; the intent is sound
-   ON, so the first tap on the feed unlocks audio for the session.
-   A deliberate tap on the bar's sound button always wins. */
-let soundTouched=false;
+let progTimer=null,wakeLock=null,pendingSkip=-1,pendingAt=0;
+let curSince=0,preloadTimer=null;
+function fmtDur(s){s=Math.max(0,Math.round(s||0));const m=Math.floor(s/60);return m+":"+String(s%60).padStart(2,"0");}
+function toast(t){const el=$("toast");el.textContent=t;el.style.display="block";setTimeout(()=>el.style.display="none",1800);}
+let pillTimer=null;
+function loadPill(){const el=$("loadpill");el.style.display="block";clearTimeout(pillTimer);pillTimer=setTimeout(()=>el.style.display="none",1200);}
+async function jpost(u,obj){try{await fetch(u,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(obj)});}catch(e){}}
+function syncMuteButtons(){
+  const t=muted?"🔇":"🔊";
+  document.querySelectorAll(".mutebtn .em").forEach(b=>{b.textContent=t;});}
 function setMuted(m){
   muted=m;
-  document.querySelectorAll("#feed video").forEach(x=>x.muted=m);
-  $("bsound").textContent=m?"🔇":"🔊";
-  if(!m){const v=slideVideo(cur);
-    if(v&&v.paused)v.play().catch(()=>{});}
-}
-feedEl.addEventListener("pointerdown",()=>{
-  if(soundTouched)return;soundTouched=true;setMuted(false);});
-$("bsound").onclick=()=>{soundTouched=true;setMuted(!muted);};
+  lsSet("vidlibFeedMuted",m?"1":"0");
+  document.querySelectorAll("#feed video.fgvideo").forEach(x=>{x.muted=m;});
+  syncMuteButtons();
+  if(!m){const v=slideVideo(cur);if(v&&v.paused)v.play().catch(()=>{});}}
 $("bdetail").onclick=()=>{
-  if(cur>=0&&items[cur])location.href="watch/"+items[cur].id;};
-document.addEventListener("keydown",e=>{
-  if(e.ctrlKey||e.metaKey||e.altKey)return;
-  const k=e.key.toLowerCase();
-  if(k!=="z"&&k!=="x")return;
-  const ae=document.activeElement;
-  if(ae&&/INPUT|TEXTAREA|SELECT/.test(ae.tagName))return;
-  const sec=slideEl(cur);if(!sec)return;
-  const b=sec.querySelector(k==="z"?".rail button.like"
-                                   :".rail button.dislike");
-  if(b)b.click();});
+  if(cur>=0&&items[cur]){
+    if(items[cur].source==="playnow"||items[cur].source==="vpsod"||items[cur].source==="fav"){toast("该来源没有详情页");return;}
+    location.href="watch/"+items[cur].id;}};
 $("bfull").onclick=()=>{
   const el=document.documentElement,v=slideVideo(cur);
   if(document.fullscreenElement)document.exitFullscreen();
   else if(el.requestFullscreen)el.requestFullscreen().catch(()=>{});
   else if(v&&v.webkitEnterFullscreen)v.webkitEnterFullscreen();};
+$("gear").onclick=()=>{$("bar").classList.toggle("open");};
+fetch("api/zip-default").then(r=>r.json()).then(d=>{if(d&&d.zip_path)$("zippath").value=d.zip_path;}).catch(()=>{});
 
-/* ---------- chrome (top bar): collapsed by default ---------- */
-/* The bar NEVER shows on its own - not on touch, not on pause.
-   The gear toggles it; while open, it re-hides after 4 s, and
-   interacting with the bar itself re-arms that timer. */
-let barTimer=null;
-function showBar(){
-  document.body.classList.remove("chrome-off");
-  clearTimeout(barTimer);
-  barTimer=setTimeout(
-    ()=>document.body.classList.add("chrome-off"),4000);
-}
-function hideBar(){
-  clearTimeout(barTimer);
-  document.body.classList.add("chrome-off");
-}
-$("peek").onclick=()=>{
-  if(document.body.classList.contains("chrome-off"))showBar();
-  else hideBar();};
-$("bar").addEventListener("pointerdown",()=>{
-  if(!document.body.classList.contains("chrome-off"))showBar();});
-
-/* ---------- feed engine ---------- */
-const io=new IntersectionObserver(es=>{
-  es.forEach(en=>{
-    const idx=+en.target.dataset.idx;
-    if(en.isIntersecting&&en.intersectionRatio>=0.6)activate(idx);
-    else if(!en.isIntersecting)deactivate(idx);
-  });
-},{root:feedEl,threshold:[0,0.6]});
-
+$("ziprefresh").onclick=async()=>{try{await fetch("api/zip-batch/refresh",{method:"POST"});toast("正在抽样新一批 ZIP…");}catch(e){toast("刷新失败");}};
+$("ziplist").onclick=async()=>{const box=$("ziplistbox");box.style.display="block";box.innerHTML="加载中…";try{const d=await (await fetch("api/zip-list")).json();let h="<button id=\"zipclose\">关闭</button><h3>当前批次（"+(d.batch.zips||[]).length+" 个 ZIP）</h3>";(d.items||[]).forEach(it=>{h+="<div style=\"padding:8px 0;border-bottom:1px solid #242a38\"><a href=\"#\" data-t=\""+it.title.replace(/"/g,"")+"\">"+it.title+"</a> · "+(it.seen?"已看":"未看")+(it.mark===1?" · ❤":it.mark===2?" · 不喜欢":"")+"</div>";});h+="<h3>归档 ZIP（按年）</h3>";Object.keys(d.years||{}).sort().forEach(y=>{h+="<div><b>"+y+"</b>："+d.years[y].map(z=>z.path.split("/").pop()+(z.cached?"（已缓存）":"")).join("、")+"</div>";});box.innerHTML=h;$("zipclose").onclick=()=>{box.style.display="none";};box.querySelectorAll("a[data-t]").forEach(a=>{a.onclick=e=>{e.preventDefault();box.style.display="none";$("srcf").value="vpsod";$("seenf").value="all";$("q").value=a.dataset.t;saveFilters();reset();};});}catch(e){box.innerHTML="加载失败";}};
+$("zipsave").onclick=async()=>{const zp=$("zippath").value.trim();if(!zp){toast("先填 ZIP 路径");return;}try{const r=await fetch("api/zip-default",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({zip_path:zp})});const d=await r.json();if(d.ok){toast("默认 ZIP 已设 · "+d.videos+" 个视频");$("srcf").value="vpsod";saveFilters();reset();}else{toast(d.message||"设置失败");}}catch(e){toast("设置失败");}};
+$("bsearch").onclick=()=>{
+  const r=$("searchrow");r.classList.add("open");$("q").focus();};
+$("qcancel").onclick=()=>{
+  $("searchrow").classList.remove("open");
+  if($("q").value){$("q").value="";clearSearch();}};
+let pnRoute=lsGet("vidlibFeedRouteMode","vps");
+if(pnRoute!=="vps"&&pnRoute!=="smart"&&pnRoute!=="direct")pnRoute="vps";
+const PN_ROUTE_KEY="vidlibFeedRoute";
+function pnLabels(){return {vps:"VPS 转发",smart:"智能",direct:"直连"};}
+function pnCachedWinner(){
+  try{const o=JSON.parse(localStorage.getItem(PN_ROUTE_KEY)||"null");
+    if(o&&Date.now()-o.at<3600e3&&(o.winner==="vps"||o.winner==="direct"))return o.winner;}catch(e){}
+  return null;}
+function pnEffective(){
+  if(pnRoute==="direct")return "direct";
+  if(pnRoute==="smart"){const w=pnCachedWinner();if(w)return w;}
+  return "vps";}
+function pnStreamUrl(it){
+  const bid=String(it.id).slice(3);
+  if(pnEffective()==="direct")return "api/pndirect/"+bid;
+  return "api/pnplay/"+bid;}
+function refreshRouteSeg(){
+  document.querySelectorAll("#routeseg button").forEach(b=>{
+    b.classList.toggle("on",b.dataset.r===pnRoute);});}
+document.querySelectorAll("#routeseg button").forEach(b=>{
+  b.onclick=()=>{
+    pnRoute=b.dataset.r;
+    lsSet("vidlibFeedRouteMode",pnRoute);
+    refreshRouteSeg();
+    items.forEach((it,i)=>{if(it.source==="playnow"){const s=slideEl(i);if(s){s._state="idle";unload(i);}}});
+    if(cur>=0){ensureLoaded(cur);preloadChain();}
+    toast("线路："+pnLabels()[pnRoute]);};});
+const HEART='<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.8"><path d="M12 21s-7.5-4.7-9.5-9C1 8.5 3 5 6.5 5c2 0 3.5 1 4.5 2.5l1 1.2 1-1.2C14 6 15.5 5 17.5 5 21 5 23 8.5 21.5 12c-2 4.3-9.5 9-9.5 9z"/></svg>';
+const SHARE='<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.8"><path d="M4 12v7a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-7M12 3v13M7 8l5-5 5 5"/></svg>';
+const PLAYICON='<svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>';
 function slideEl(idx){return feedEl.children[idx]||null;}
-function slideVideo(idx){const s=slideEl(idx);
-  return s?s.querySelector("video"):null;}
-
-function addSlide(it,idx){
-  const sec=document.createElement("section");
-  sec.className="slide";sec.dataset.idx=idx;
-  const bg=document.createElement("img");
-  bg.className="bgimg";bg.src=it.thumb;bg.alt="";
-  const v=document.createElement("video");
-  v.playsInline=true;v.setAttribute("playsinline","");
-  v.preload="none";v.poster=it.thumb;v.muted=muted;
-  v.className=(it.height>=it.width&&it.height>0)?"fit-cover":"fit-contain";
-  const flash=document.createElement("div");flash.className="flash";
-  const boost=document.createElement("div");boost.className="boost";
-  boost.textContent="2 倍速播放中";
-  const meta=document.createElement("div");meta.className="meta";
-  const tags=it.tags?it.tags.split(/[,，、\s]+/).filter(Boolean)
-    .map(t=>"#"+t).join(" "):"";
-  meta.innerHTML='<div class="ttl"></div><div class="sub"></div>';
-  const ttl=meta.querySelector(".ttl");
-  const sflag=document.createElement("span");
-  sflag.className="seenflag"+(it.seen?" show":"");
-  sflag.textContent="✓";
-  ttl.appendChild(sflag);
-  ttl.appendChild(document.createTextNode(it.title));
-  ttl.onclick=()=>ttl.classList.toggle("open");
-  meta.querySelector(".sub").innerHTML=
-    (tags?tags+" · ":"")+fmtDur(it.duration)+" · "+fmtSize(it.size)+" · "+
-
-    (it.cached?' <span class="badge">本地缓存</span>':"");
-  const rail=document.createElement("div");rail.className="rail";
-  function railBtn(txt,lab,fn){
-    const b=document.createElement("button");b.textContent=txt;
-    b.onclick=e=>{e.stopPropagation();fn(b);};
-    const l=document.createElement("div");l.className="lab";
-    l.textContent=lab;rail.appendChild(b);rail.appendChild(l);
-    return [b,l];}
-  const [bLike]=railBtn("❤","喜欢",b=>{
-    const nm=it.mark===1?0:1;it.mark=nm;
-    jpost("api/mark",{id:it.id,mark:nm});
-    b.classList.toggle("on",nm===1);
-    if(nm===1)bDislike.classList.toggle("on",false);
-  });
-  bLike.classList.add("like");
-  bLike.classList.toggle("on",it.mark===1);
-  const [bDislike]=railBtn("👎","不喜欢",b=>{
-    if(it.mark===2){
-      it.mark=0;jpost("api/mark",{id:it.id,mark:0});
-      b.classList.toggle("on",false);return;}
-    it.mark=2;jpost("api/mark",{id:it.id,mark:2});
-    b.classList.toggle("on",true);
-    bLike.classList.toggle("on",false);
-    if(!it.seen)markSeen(sec,it,true);
-    const nx=slideEl(idx+1);
-    if(nx)nx.scrollIntoView({behavior:"smooth"});
-    else toast("已标记不喜欢（已是最后一条）");
-  });
-  bDislike.classList.add("dislike");
-  bDislike.classList.toggle("on",it.mark===2);
-  const seek=document.createElement("div");seek.className="seek";
-  seek.innerHTML='<div class="tbub"></div><div class="track">'+
-    '<div class="buf"></div><div class="fill"></div></div>'+
-    '<div class="knob"></div>';
-  attachSeek(seek,v,it);
-  attachGestures(v,flash,boost);
-  v.addEventListener("timeupdate",()=>{
-    if(seek.classList.contains("scrub"))return;
-    const f=seek.querySelector(".fill"),bf=seek.querySelector(".buf"),
-          kb=seek.querySelector(".knob");
-    if(v.duration>0){
-      const p=v.currentTime/v.duration*100;
-      f.style.width=p+"%";kb.style.left=p+"%";}
-    try{if(v.buffered.length&&v.duration>0)
-      bf.style.width=(v.buffered.end(v.buffered.length-1)
-        /v.duration*100)+"%";}catch(e){}
-    if(v.currentTime>=3&&!seenSent.has(it.id))markSeen(sec,it,true);
-  });
-  v.addEventListener("play",()=>{
-    if(navigator.wakeLock&&!wakeLock)
-      navigator.wakeLock.request("screen").then(w=>wakeLock=w)
-        .catch(()=>{});});
-  v.addEventListener("ended",()=>{
-    if(!seenSent.has(it.id))markSeen(sec,it,true);
-    const nx=slideEl(idx+1);
-    if(nx)nx.scrollIntoView({behavior:"smooth"});
-  });
-  sec.appendChild(bg);sec.appendChild(v);sec.appendChild(flash);
-  sec.appendChild(boost);sec.appendChild(meta);sec.appendChild(rail);
-  sec.appendChild(seek);
-  feedEl.appendChild(sec);io.observe(sec);
-}
-
+function slideVideo(idx){const s=slideEl(idx);return s?s.querySelector("video.fgvideo"):null;}
+function visibleOrder(){
+  const out=[];
+  Array.from(feedEl.children).forEach(s=>{
+    if(s.style.display!=="none")out.push(+s.dataset.idx);});
+  return out;}
+function posOf(idx){return visibleOrder().indexOf(idx);}
+function isEnd(idx){return idx===items.length&&endCardShown;}
+function isBad(idx){const s=slideEl(idx);return !!(s&&s._state==="bad");}
+function isReady(idx){
+  if(isEnd(idx))return true;
+  const s=slideEl(idx);if(!s)return false;
+  const v=slideVideo(idx);
+  if(s._state==="ready")return true;
+  return !!(v&&v.readyState>=2&&v.videoWidth>0);}
+function neighbor(from,dir){
+  const order=visibleOrder();let p=order.indexOf(from);
+  if(p<0)return -1;
+  while(true){
+    p+=dir;
+    if(p<0||p>=order.length)return -1;
+    const idx=order[p];
+    if(isEnd(idx))return idx;
+    if(!isBad(idx))return idx;}}
+function render(dragY,animate){
+  const order=visibleOrder();const cp=order.indexOf(cur);
+  Array.from(feedEl.children).forEach(s=>{
+    const idx=+s.dataset.idx;const p=order.indexOf(idx);
+    if(p<0){s.classList.remove("on");return;}
+    const d=p-cp;
+    s.classList.toggle("on",Math.abs(d)<=1);
+    s.style.transition=animate?"transform .32s cubic-bezier(.22,.61,.36,1)":"none";
+    s.style.transform="translate3d(0,calc("+(d*100)+"% + "+(dragY||0)+"px),0)";});}
+let navLockUntil=0;
+function animateTo(target){
+  navLockUntil=Date.now()+450;
+  const old=cur;
+  cur=target;pendingSkip=-1;
+  render(0,true);
+  activate(target);
+  if(old>=0&&old!==target)setTimeout(()=>deactivate(old),200);}
+let lastManualAt=0;
+function tryMove(dir,auto){
+  if(cur<0)return;
+  if(!auto&&Date.now()<navLockUntil){render(0,true);return;}
+  if(auto&&Date.now()-lastManualAt<600)return;
+  if(!auto)lastManualAt=Date.now();
+  const target=neighbor(cur,dir);
+  if(target<0){render(0,true);if(dir>0&&!done){loadMore();loadPill();}return;}
+  if(isEnd(target)||isReady(target)||dir<0){animateTo(target);return;}
+  if(!auto&&pendingSkip===target&&Date.now()-pendingAt>2500){markBad(target);return;}
+  preloadChain();
+  render(0,true);
+  pendingSkip=target;pendingAt=Date.now();if(!auto)loadPill();}
+function fmtLikes(n){if(n>=10000){const w=(n/10000).toFixed(1);return (w.endsWith(".0")?w.slice(0,-2):w)+"万";}return String(n);}
+function toggleLike(it,likeBtn,dislikeBtn){
+  const nm=it.mark===1?0:1;it.mark=nm;
+  jpost("api/mark",{id:it.id,mark:nm,title:it.title});
+  likeBtn.classList.toggle("liked",nm===1);
+  if(nm===1)dislikeBtn.classList.remove("on");}
+function toggleDislike(it,likeBtn,dislikeBtn,idx,sec){
+  if(it.mark===2){
+    it.mark=0;jpost("api/mark",{id:it.id,mark:0,title:it.title});
+    dislikeBtn.classList.remove("on");return;}
+  it.mark=2;jpost("api/mark",{id:it.id,mark:2,title:it.title});
+  dislikeBtn.classList.add("on");
+  likeBtn.classList.remove("liked");
+  if(!it.seen)markSeen(sec,it,true);
+  tryMove(1,true);}
 function markSeen(sec,it,ns){
   it.seen=ns;
   if(ns)seenSent.add(it.id);else seenSent.delete(it.id);
-  jpost("api/seen",{id:it.id,seen:ns});
+  jpost("api/seen",{id:it.id,seen:ns,title:it.title});
   const fl=sec.querySelector(".seenflag");
-  if(fl)fl.classList.toggle("show",ns);
-}
-
-function attachSeek(seek,v,it){
-  const fill=seek.querySelector(".fill"),knob=seek.querySelector(".knob"),
-        bub=seek.querySelector(".tbub");
-  let scrubbing=false,wasPlaying=false;
-  function ratio(e){const r=seek.getBoundingClientRect();
-    return Math.min(1,Math.max(0,(e.clientX-r.left)/r.width));}
-  function show(e){const p=ratio(e);
-    fill.style.width=(p*100)+"%";knob.style.left=(p*100)+"%";
-    bub.style.left=(p*100)+"%";
-    if(v.duration>0)bub.textContent=fmtDur(p*v.duration)
-      +" / "+fmtDur(v.duration);
-    return p;}
-  seek.addEventListener("pointerdown",e=>{
+  if(fl)fl.classList.toggle("show",ns);}
+function buildSlide(it,idx){
+  const sec=document.createElement("section");
+  sec.className="slide";sec.dataset.idx=idx;sec._item=it;sec._state="idle";sec._lastProg=0;
+  const bg=document.createElement("div");bg.className="bgimg";
+  if(it.thumb)bg.style.backgroundImage='url("'+it.thumb+'")';
+  sec.appendChild(bg);
+  const v=document.createElement("video");
+  v.className="fgvideo";v.preload="auto";v.playsInline=true;v.loop=true;v.muted=true;
+  if(it.thumb)v.poster=it.thumb;
+  sec.appendChild(v);
+  const actions=document.createElement("div");actions.className="actions";
+  const av=document.createElement("div");av.className="avatar";
+  av.textContent=(it.source==="playnow"?"P":(it.title||"视").charAt(0)||"视");
+  const plus=document.createElement("div");plus.className="plus";plus.textContent="+";
+  av.appendChild(plus);actions.appendChild(av);
+  const likeBtn=document.createElement("button");
+  likeBtn.className="act like";likeBtn.innerHTML=HEART+"<span>"+(it.likes?fmtLikes(it.likes):"喜欢")+"</span>";
+  if(it.mark===1)likeBtn.classList.add("liked");
+  const dislikeBtn=document.createElement("button");
+  dislikeBtn.className="act dislike";
+  dislikeBtn.innerHTML='<span class="em">👎</span><span>不喜欢</span>';
+  if(it.mark===2)dislikeBtn.classList.add("on");
+  likeBtn.onclick=e=>{e.stopPropagation();toggleLike(it,likeBtn,dislikeBtn);};
+  dislikeBtn.onclick=e=>{e.stopPropagation();toggleDislike(it,likeBtn,dislikeBtn,idx,sec);};
+  actions.appendChild(likeBtn);actions.appendChild(dislikeBtn);
+  const shareBtn=document.createElement("button");
+  shareBtn.className="act";shareBtn.innerHTML=SHARE+"<span>分享</span>";
+  shareBtn.onclick=e=>{e.stopPropagation();
+    if(navigator.share){navigator.share({title:it.title,text:it.title}).catch(()=>{});}
+    else toast("此浏览器不支持分享");};
+  actions.appendChild(shareBtn);
+  const muteBtn=document.createElement("button");
+  muteBtn.className="act mutebtn";
+  muteBtn.innerHTML='<span class="em">'+(muted?"🔇":"🔊")+'</span><span>声音</span>';
+  muteBtn.onclick=e=>{e.stopPropagation();setMuted(!muted);};
+  actions.appendChild(muteBtn);
+  sec.appendChild(actions);
+  const info=document.createElement("div");info.className="info";
+  const srcName=it.author||(it.source==="playnow"?"playnow":(it.source==="vpsod"?"vpsod":(it.source||"视频库")));
+  const user=document.createElement("div");user.className="user";
+  if(it.author){const a=document.createElement("a");a.textContent="@"+srcName;a.href="https://www.douyin.com/jingxuan/search/"+encodeURIComponent(it.author);a.target="_blank";a.rel="noopener";a.style.color="inherit";a.style.textDecoration="none";a.onclick=e=>e.stopPropagation();user.appendChild(a);}else{user.textContent="@"+srcName;}
+  const sflag=document.createElement("span");
+  sflag.className="seenflag"+(it.seen?" show":"");sflag.textContent=" ✓";
+  user.appendChild(sflag);
+  const cap=document.createElement("div");cap.className="cap";
+  if(it.search_query){const ta=document.createElement("a");ta.textContent=it.title;ta.href="https://www.douyin.com/jingxuan/search/"+encodeURIComponent(it.search_query);ta.target="_blank";ta.rel="noopener";ta.style.color="inherit";ta.style.textDecoration="none";ta.onclick=e=>e.stopPropagation();cap.appendChild(ta);}else{cap.textContent=it.title;}
+  const music=document.createElement("div");music.className="music";
+  music.innerHTML='<span class="disc">♪</span><span>原声 · '+srcName+'</span>';
+  info.appendChild(user);info.appendChild(cap);info.appendChild(music);
+  sec.appendChild(info);
+  const prog=document.createElement("div");prog.className="progress";
+  const track=document.createElement("div");track.className="track";
+  const buf=document.createElement("div");buf.className="buf";
+  const fill=document.createElement("div");fill.className="fill";
+  const knob=document.createElement("div");knob.className="knob";
+  prog.appendChild(track);prog.appendChild(buf);prog.appendChild(fill);prog.appendChild(knob);
+  const tb=document.createElement("div");tb.className="timebubble";
+  function updateProg(){
+    if(v.duration>0){
+      const r=v.currentTime/v.duration;
+      fill.style.transform="scaleX("+r+")";knob.style.left=(r*100)+"%";
+      try{if(v.buffered.length)
+        buf.style.transform="scaleX("+(v.buffered.end(v.buffered.length-1)/v.duration)+")";}catch(e){}}}
+  let dragging=false;
+  function seekFromEvent(e){
+    const r=prog.getBoundingClientRect();
+    const ratio=Math.max(0,Math.min(1,(e.clientX-r.left)/r.width));
+    if(v.duration>0){
+      v.currentTime=ratio*v.duration;
+      fill.style.transform="scaleX("+ratio+")";knob.style.left=(ratio*100)+"%";
+      tb.textContent=fmtDur(ratio*v.duration)+" / "+fmtDur(v.duration);}
+    return ratio;}
+  function onDragMove(e){if(!dragging)return;e.preventDefault();seekFromEvent(e);}
+  function onDragUp(e){
+    if(!dragging)return;
+    dragging=false;prog.classList.remove("dragging");tb.style.display="none";
+    window.removeEventListener("pointermove",onDragMove);
+    window.removeEventListener("pointerup",onDragUp);
+    window.removeEventListener("pointercancel",onDragUp);
+    if(v.duration>0)jpost("api/progress",{id:it.id,pos:v.currentTime,title:it.title});}
+  prog.addEventListener("pointerdown",e=>{
+    e.stopPropagation();e.preventDefault();
     if(!v.duration)return;
-    scrubbing=true;wasPlaying=!v.paused;
-    seek.classList.add("scrub");
-    try{seek.setPointerCapture(e.pointerId);}catch(err){}
-    v.pause();show(e);e.preventDefault();e.stopPropagation();});
-  seek.addEventListener("pointermove",e=>{
-    if(scrubbing)show(e);});
-  function finish(e){
-    if(!scrubbing)return;scrubbing=false;
-    seek.classList.remove("scrub");
-    const p=ratio(e);
-    if(v.duration>0){v.currentTime=p*v.duration;
-      jpost("api/progress",{id:it.id,pos:v.currentTime});}
-    if(wasPlaying)v.play().catch(()=>{});}
-  seek.addEventListener("pointerup",finish);
-  seek.addEventListener("pointercancel",finish);
-}
-
-function attachGestures(v,flash,boost){
-  let downT=0,downX=0,downY=0,lastTap=0,lpTimer=null,boosted=false,
-      tapTimer=null;
-  function showFlash(t){flash.textContent=t;
-    flash.classList.add("show");
-    setTimeout(()=>flash.classList.remove("show"),550);}
-  v.addEventListener("pointerdown",e=>{
-    downT=Date.now();downX=e.clientX;downY=e.clientY;boosted=false;
-    clearTimeout(lpTimer);
-    lpTimer=setTimeout(()=>{boosted=true;v.playbackRate=2;
-      boost.classList.add("show");},420);});
-  v.addEventListener("pointerup",e=>{
-    clearTimeout(lpTimer);
-    if(boosted){v.playbackRate=1;boost.classList.remove("show");return;}
-    const dt=Date.now()-downT,
-          moved=Math.hypot(e.clientX-downX,e.clientY-downY);
-    if(dt>320||moved>12)return;
-    const now=Date.now(),rect=v.getBoundingClientRect(),
-          x=(e.clientX-rect.left)/rect.width;
-    if(now-lastTap<300){
-      clearTimeout(tapTimer);lastTap=0;
-      if(v.duration>0){
-        if(x<0.4){v.currentTime=Math.max(0,v.currentTime-10);
-          showFlash("⟲ 快退 10 秒");}
-        else if(x>0.6){v.currentTime=Math.min(v.duration,
-          v.currentTime+10);showFlash("快进 10 秒 ⟳");}
-        else{v.currentTime=0;showFlash("从头播放");}
-      }
+    dragging=true;prog.classList.add("dragging");tb.style.display="block";
+    seekFromEvent(e);
+    window.addEventListener("pointermove",onDragMove);
+    window.addEventListener("pointerup",onDragUp);
+    window.addEventListener("pointercancel",onDragUp);});
+  sec.appendChild(prog);sec.appendChild(tb);
+  const bigplay=document.createElement("div");bigplay.className="bigplay";
+  bigplay.innerHTML=PLAYICON;sec.appendChild(bigplay);
+  const spinner=document.createElement("div");spinner.className="spinner";sec.appendChild(spinner);
+  const heartpop=document.createElement("div");heartpop.className="heartpop";
+  heartpop.innerHTML='<svg viewBox="0 0 24 24"><path d="M12 21s-7.5-4.7-9.5-9C1 8.5 3 5 6.5 5c2 0 3.5 1 4.5 2.5l1 1.2 1-1.2C14 6 15.5 5 17.5 5 21 5 23 8.5 21.5 12c-2 4.3-9.5 9-9.5 9z"/></svg>';
+  sec.appendChild(heartpop);
+  sec._video=v;sec._bigplay=bigplay;sec._spinner=spinner;sec._heartpop=heartpop;
+  sec._likeBtn=likeBtn;sec._dislikeBtn=dislikeBtn;
+  v.addEventListener("timeupdate",()=>{
+    updateProg();
+    if(v.currentTime>=3&&!seenSent.has(it.id))markSeen(sec,it,true);});
+  v.addEventListener("loadedmetadata",()=>{
+    sec._lastProg=Date.now();
+    if(v.videoHeight>v.videoWidth)v.classList.add("portrait");
+    if(!it.duration&&v.duration>0)it.duration=v.duration;
+    updateProg();});
+  function markReady(){
+    if(v.videoWidth===0&&v.readyState>=2){setTimeout(()=>{if(sec._state!=="bad"&&v.videoWidth===0&&v.readyState>=2)markBad(idx);},900);return;}
+    sec._lastProg=Date.now();
+    if(sec._state!=="bad")sec._state="ready";
+    spinner.style.display="none";
+    if(idx===pendingSkip&&cur!==idx){pendingSkip=-1;animateTo(idx);}}
+  v.addEventListener("loadeddata",markReady);
+  v.addEventListener("canplay",markReady);
+  v.addEventListener("progress",()=>{sec._lastProg=Date.now();updateProg();if(idx===cur)preloadChain();});
+  v.addEventListener("playing",()=>{
+    markReady();bigplay.style.display="none";
+    if(idx===cur)preloadChain();});
+  v.addEventListener("pause",()=>{
+    if(idx===cur&&sec._state==="ready")bigplay.style.display="flex";});
+  v.addEventListener("play",()=>{
+    if(navigator.wakeLock&&!wakeLock)
+      navigator.wakeLock.request("screen").then(w=>wakeLock=w).catch(()=>{});});
+  v.addEventListener("ended",()=>{
+    if(idx!==cur)return;
+    if(!seenSent.has(it.id))markSeen(sec,it,true);
+    tryMove(1,true);});
+  v.addEventListener("waiting",()=>{
+    if(idx===cur&&v.readyState<2)spinner.style.display="block";});
+  v.addEventListener("error",()=>{
+    if(!v.src)return;
+    markBad(idx);});
+  return sec;}
+function markBad(idx){
+  const sec=slideEl(idx);if(!sec||sec._state==="bad")return;
+  sec._state="bad";
+  if(sec._spinner)sec._spinner.style.display="none";
+  const wasPending=pendingSkip===idx;
+  if(wasPending)pendingSkip=-1;
+  if(idx===cur){
+    const t=neighbor(cur,1);
+    if(t>=0){if(isReady(t)||isEnd(t))animateTo(t);else{ensureLoaded(t);pendingSkip=t;pendingAt=Date.now();}}
+    else if(!done)loadMore();}
+  else if(cur>=0){
+    const t=neighbor(cur,1);
+    if(t>=0){ensureLoaded(t);
+      if(pendingSkip>=0||wasPending){if(isReady(t)||isEnd(t))animateTo(t);else{pendingSkip=t;pendingAt=Date.now();}}}}}
+function srcKey(it){return String(it.id)+"|"+it.stream;}
+function streamUrl(it){
+  if(it.source==="playnow"){it.stream=pnStreamUrl(it);}
+  return it.stream;}
+function assignSrc(idx,url,isBlob){
+  const it=items[idx],v=slideVideo(idx),sec=slideEl(idx);
+  if(!v||!it)return;
+  v.dataset.forId=srcKey(it);
+  if(sec)sec._blobbed=!!isBlob;
+  v.src=url;
+  if(it.pos>5&&(!it.duration||it.pos<it.duration-10)){
+    v.addEventListener("loadedmetadata",()=>{
+      try{v.currentTime=it.pos;}catch(e){}},{once:true});}
+  if(sec){sec._lastProg=Date.now();sec._loadStart=Date.now();}}
+function ensureLoaded(idx){
+  if(idx<0||idx>=items.length)return;
+  const it=items[idx],v=slideVideo(idx),sec=slideEl(idx);
+  if(!v||!sec||sec._state==="bad")return;
+  const url=streamUrl(it);
+  if(v.dataset.forId===srcKey(it)&&v.src){
+    if(it.short&&blobs.has(it.id)&&!sec._blobbed){
+      sec._state="loading";sec._lastProg=Date.now();sec._loadStart=Date.now();
+      assignSrc(idx,blobs.get(it.id),true);
+    }else if(v.readyState>=2)sec._state="ready";
+    return;}
+  sec._state="loading";sec._lastProg=Date.now();sec._loadStart=Date.now();
+  if(idx===cur&&sec._spinner)sec._spinner.style.display="block";
+  if(it.short&&blobs.has(it.id)){
+    assignSrc(idx,blobs.get(it.id),true);
+  }else{
+    assignSrc(idx,url);}
+  clearTimeout(sec._watch);
+  sec._watch=setTimeout(function check(){
+    if(sec._state!=="loading")return;
+    if(v.readyState>=2){sec._state="ready";return;}
+    if(v.readyState>=1&&v.videoWidth===0&&Date.now()-(sec._loadStart||0)>6000){markBad(idx);return;}
+    if(v.error||v.networkState===3){markBad(idx);return;}
+    if(Date.now()-(sec._lastProg||sec._loadStart||0)>(idx===cur?6000:12000)){markBad(idx);return;}
+    if(Date.now()-(sec._loadStart||0)>(idx===cur?15000:25000)){markBad(idx);return;}
+    sec._watch=setTimeout(check,1000);},1000);}
+function unload(idx){
+  const v=slideVideo(idx),sec=slideEl(idx);
+  if(!v||!sec)return;
+  if(sec._state==="bad")return;
+  try{v.pause();}catch(e){}
+  v.removeAttribute("src");delete v.dataset.forId;
+  try{v.load();}catch(e){}
+  sec._state="idle";
+  if(sec._spinner)sec._spinner.style.display="none";}
+function bufferedAhead(v){
+  try{
+    for(let i=0;i<v.buffered.length;i++){
+      if(v.currentTime>=v.buffered.start(i)-0.5&&v.currentTime<=v.buffered.end(i))
+        return v.buffered.end(i)-v.currentTime;}
+  }catch(e){}
+  return 0;}
+function currentReadyForPreload(){
+  const v=slideVideo(cur);if(!v)return true;
+  if(v.readyState>=4)return true;
+  if(v.readyState>=3&&bufferedAhead(v)>=2)return true;
+  if(Date.now()-curSince>1200)return true;
+  return false;}
+function onBlobReady(idx,u){
+  const it=items[idx],v=slideVideo(idx),sec=slideEl(idx);
+  if(!it||!v||!sec||sec._state==="bad")return;
+  if(idx===cur){
+    if(v.src&&v.src.indexOf("blob:")===0)return;
+    const t=v.currentTime||0;
+    assignSrc(idx,u,true);
+    if(t>0.5)v.addEventListener("loadedmetadata",()=>{try{v.currentTime=t;}catch(e){}},{once:true});
+    v.play().catch(()=>{});
+  }else{
+    ensureLoaded(idx);
+    if(idx===pendingSkip&&cur!==idx&&isReady(idx)){pendingSkip=-1;animateTo(idx);}
+  }}
+function pruneBlobs(order,cp){
+  const keep=new Set();
+  order.forEach((idx,p)=>{
+    if(p>=cp-1&&p<=cp+AHEAD&&items[idx])keep.add(items[idx].id);});
+  const m=manifest();
+  for(const [id,u] of Array.from(blobs.entries())){
+    if(keep.has(id))continue;
+    try{URL.revokeObjectURL(u);}catch(e){}
+    blobs.delete(id);
+    blobBytes=Math.max(0,blobBytes-((m[id]&&m[id].size)||0));
+  }}
+function preloadChain(){
+  clearTimeout(preloadTimer);
+  const order=visibleOrder();const cp=order.indexOf(cur);
+  order.forEach((idx,p)=>{
+    if((p<cp-1||p>cp+AHEAD)&&!isEnd(idx))unload(idx);});
+  pruneBlobs(order,cp);
+  if(cur>=items.length-(AHEAD+1))loadMore();
+  const n1=neighbor(cur,1);
+  if(n1<0||isEnd(n1))return;
+  ensureLoaded(n1);
+  if(!isReady(n1)){preloadTimer=setTimeout(preloadChain,400);return;}
+  let n=n1;
+  for(let k=0;k<AHEAD;k++){
+    n=neighbor(n,1);if(n<0||isEnd(n))break;
+    const it=items[n];if(!it)continue;
+    if(it.short&&!blobs.has(it.id)){
+      if(inflight.has(it.id))return;
+      if(blobBytes+it.size>BLOB_BUDGET)return;
+      const idx=n;
+      fetchShort(it).then(u=>{onBlobReady(idx,u);preloadChain();})
+        .catch(()=>{preloadTimer=setTimeout(preloadChain,1500);});
+      return;
+    }
+  }
+  const cit=items[cur],cv=slideVideo(cur);
+  if(cit&&cit.short&&!blobs.has(cit.id)&&cv&&cv.readyState<4&&!inflight.has(cit.id)){
+    fetchShort(cit).then(u=>{onBlobReady(cur,u);preloadChain();})
+      .catch(()=>{preloadTimer=setTimeout(preloadChain,1500);});
+  }}
+function activate(idx){
+  if(isEnd(idx)){
+    Array.from(feedEl.children).forEach(s=>{const v=s.querySelector("video.fgvideo");if(v&&!v.paused)v.pause();});
+    return;}
+  const sec=slideEl(idx);if(!sec)return;
+  const v=slideVideo(idx);if(!v)return;
+  curSince=Date.now();
+  ensureLoaded(idx);
+  v.muted=muted;
+  if(sec._bigplay)sec._bigplay.style.display="none";
+  v.play().catch(()=>{});
+  preloadChain();
+  clearInterval(progTimer);
+  progTimer=setInterval(()=>{const cv=slideVideo(cur);
+    if(cv&&!cv.paused&&items[cur])jpost("api/progress",{id:items[cur].id,pos:cv.currentTime,title:items[cur].title});},10000);}
+function deactivate(idx){
+  const v=slideVideo(idx);if(!v)return;
+  if(!v.paused){v.pause();
+    if(items[idx])jpost("api/progress",{id:items[idx].id,pos:v.currentTime,title:items[idx].title});}}
+let drag=null,lastTapAt=0,lastTapIdx=-1,tapTimer=null;
+feedEl.addEventListener("pointerdown",e=>{
+  if(Date.now()<navLockUntil)return;
+  if(e.target.closest("a,button,input,select,.progress,#bar,#topbar,#searchrow"))return;
+  drag={y0:e.clientY,y:e.clientY,t0:Date.now(),ly:e.clientY,lt:Date.now(),v:0,moved:false};
+  feedEl.setPointerCapture(e.pointerId);});
+feedEl.addEventListener("pointermove",e=>{
+  if(!drag)return;
+  const now=Date.now();
+  drag.v=(e.clientY-drag.ly)/Math.max(1,now-drag.lt);
+  drag.ly=e.clientY;drag.lt=now;drag.y=e.clientY;
+  let dy=drag.y-drag.y0;
+  const _vh=window.innerHeight||800;
+  dy=Math.max(-_vh,Math.min(_vh,dy));
+  if(Math.abs(dy)>8)drag.moved=true;
+  const order=visibleOrder();const cp=order.indexOf(cur);
+  if((cp<=0&&dy>0)||(cp>=order.length-1&&dy<0))dy*=0.35;
+  render(dy,false);});
+feedEl.addEventListener("pointerup",e=>{
+  if(!drag)return;
+  const dy=drag.y-drag.y0,vel=drag.v,moved=drag.moved;
+  drag=null;
+  if(!moved){
+    render(0,true);
+    const now=Date.now();
+    if(now-lastTapAt<300&&lastTapIdx===cur){
+      clearTimeout(tapTimer);lastTapAt=0;
+      const sec=slideEl(cur);
+      if(sec&&items[cur]){
+        toggleLike(items[cur],sec._likeBtn,sec._dislikeBtn);
+        sec._heartpop.classList.add("show");
+        setTimeout(()=>sec._heartpop.classList.remove("show"),500);}
       return;}
-    lastTap=now;
+    lastTapAt=now;lastTapIdx=cur;
     tapTimer=setTimeout(()=>{
-      if(v.paused)v.play().catch(()=>{});else v.pause();
-    },290);});
-  v.addEventListener("pointercancel",()=>{clearTimeout(lpTimer);
-    if(boosted){v.playbackRate=1;boost.classList.remove("show");}});
-}
-
+      if(lastTapAt===now){
+        const v=slideVideo(cur);if(!v)return;
+        if(v.paused){v.play().catch(()=>{});}
+        else v.pause();}},300);
+    return;}
+  if(dy<-70||vel<-0.45)tryMove(1,false);
+  else if(dy>70||vel>0.45)tryMove(-1,false);
+  else render(0,true);});
+feedEl.addEventListener("pointercancel",()=>{drag=null;render(0,true);});
+let wheelAcc=0,wheelAt=0,wheelLocked=false,wheelQuiet=null;
+feedEl.addEventListener("wheel",e=>{
+  e.preventDefault();
+  if(wheelLocked){
+    clearTimeout(wheelQuiet);
+    wheelQuiet=setTimeout(()=>{wheelLocked=false;wheelAcc=0;},280);
+    return;}
+  const now=Date.now();
+  if(now-wheelAt>600)wheelAcc=0;
+  wheelAt=now;
+  const unit=e.deltaMode===1?16:(e.deltaMode===2?(window.innerHeight||800):1);
+  wheelAcc+=e.deltaY*unit;
+  if(Math.abs(wheelAcc)>50){
+    const d=wheelAcc>0?1:-1;wheelAcc=0;
+    wheelLocked=true;
+    clearTimeout(wheelQuiet);
+    wheelQuiet=setTimeout(()=>{wheelLocked=false;},280);
+    tryMove(d,false);}},{passive:false});
 function addEndCard(){
   if(endCardShown)return;endCardShown=true;
   const sec=document.createElement("section");
-  sec.className="slide endcard";sec.dataset.idx=items.length;
-  sec.innerHTML=items.length?"<div>— 刷完了 —</div>"
-    :"<div>没有符合条件的视频。</div>";
+  sec.className="slide endcard";sec.dataset.idx=items.length;sec._state="ready";
+  const msg=document.createElement("div");
+  msg.textContent=items.length?"— 刷完了 —":"没有符合条件的视频。";
+  sec.appendChild(msg);
   if($("seenf").value==="unseen"){
     const b=document.createElement("button");
     b.textContent="看全部视频（随机）";
-    b.onclick=()=>{$("seenf").value="all";reset();};
+    b.onclick=()=>{$("seenf").value="all";saveFilters();reset();};
     sec.appendChild(b);}
   const b2=document.createElement("button");
   b2.textContent="再随机一轮";b2.onclick=()=>reset();
   sec.appendChild(b2);
-  feedEl.appendChild(sec);
-}
-
-function setSrc(idx){
-  const it=items[idx],v=slideVideo(idx);if(!v)return;
-  if(v.dataset.forId==String(it.id))return;
-  v.dataset.forId=String(it.id);
-  function seekPos(){
-    if(it.pos>5&&(!it.duration||it.pos<it.duration-10)){
-      v.addEventListener("loadedmetadata",()=>{
-        try{v.currentTime=it.pos;}catch(e){}},{once:true});}}
-  if(!it.short){v.src=it.stream;seekPos();return;}
-  if(idx===0&&it.cached){
-    /* Session opener: the server already holds this file in its
-       local cache, so stream it at once for a fast start instead
-       of waiting for a full blob download first. */
-    v.src=it.stream;seekPos();return;}
-  /* Short: play ONLY from the (persistent) blob cache - never
-     start a parallel stream download of the same file. Fall
-     back to streaming only if the blob takes >3 s or fails. */
-  let fell=false;
-  const timer=setTimeout(()=>{
-    if(v.dataset.forId==String(it.id)&&!v.src){
-      fell=true;v.src=it.stream;seekPos();
-      if(idx===cur)v.play().catch(()=>{});}},3000);
-  fetchShort(it).then(u=>{
-    clearTimeout(timer);
-    if(v.dataset.forId!=String(it.id)||fell)return;
-    v.src=u;seekPos();
-    if(idx===cur)v.play().catch(()=>{});})
-  .catch(()=>{clearTimeout(timer);
-    if(v.dataset.forId==String(it.id)&&!v.src){
-      v.src=it.stream;seekPos();
-      if(idx===cur)v.play().catch(()=>{});}});
-}
-
-function activate(idx){
-  if(idx===cur||idx>=items.length)return;
-  if(cur>=0)deactivate(cur);
-  cur=idx;const v=slideVideo(idx);if(!v)return;
-  setSrc(idx);v.muted=muted;
-  v.play().catch(()=>{});
-  clearInterval(progTimer);
-  progTimer=setInterval(()=>{const cv=slideVideo(cur);
-    if(cv&&!cv.paused)jpost("api/progress",
-      {id:items[cur].id,pos:cv.currentTime});},10000);
-  prefetchAround(idx);
-  if(idx>=items.length-3)loadMore();
-}
-
-function deactivate(idx){
-  const v=slideVideo(idx);if(!v)return;
-  if(!v.paused){v.pause();
-    if(idx<items.length)jpost("api/progress",
-      {id:items[idx].id,pos:v.currentTime});}
-}
-
-function prefetchAround(idx){
-  for(let j=idx+1;j<=Math.min(idx+2,items.length-1);j++){
-    const it=items[j];
-    if(it.short)fetchShort(it).catch(()=>{});
-    else if(j===idx+1){
-      const v=slideVideo(j);
-      if(v&&v.dataset.forId!==String(it.id)){
-        v.preload="auto";setSrc(j);v.pause();}}
-  }
-}
-
+  feedEl.appendChild(sec);}
 async function loadMore(){
   if(loading||done)return;loading=true;
   try{
     const qs=new URLSearchParams({mode:$("mode").value,
-      seen:$("seenf").value,mark:$("markf").value,lib:$("libf").value,q:$("q").value.trim(),
+      seen:$("seenf").value,mark:$("markf").value,src:$("srcf").value,lib:$("libf").value,q:$("q").value.trim(),
       seed:seed,offset:offset,limit:12});
     const d=await (await fetch("api/feed?"+qs)).json();
     total=d.total;
-    d.items.forEach(it=>{items.push(it);addSlide(it,items.length-1);});
+    d.items.forEach(it=>{items.push(it);
+      const s=buildSlide(it,items.length-1);
+      feedEl.appendChild(s);});
     offset+=d.items.length;
     if(d.done)done=true;
     if(done)addEndCard();
-    if(cur<0&&items.length)activate(0);
+    if(cur<0&&items.length){cur=0;render(0,false);activate(0);}
+    else{render(0,false);
+      if(cur>=0&&isBad(cur)){const t=neighbor(cur,1);
+        if(t>=0){if(isReady(t)||isEnd(t))animateTo(t);else{ensureLoaded(t);pendingSkip=t;pendingAt=Date.now();}}}}
+    applyClientSearch($("q").value.trim());
   }catch(e){toast("加载失败，检查网络");}
-  loading=false;
-}
-
+  loading=false;}
 function reset(){
-  items=[];offset=0;total=0;done=false;endCardShown=false;cur=-1;
+  items=[];offset=0;total=0;done=false;endCardShown=false;cur=-1;pendingSkip=-1;
   seed=Math.floor(Math.random()*1e9);seenSent.clear();
-  feedEl.innerHTML="";feedEl.scrollTop=0;
-  loadMore();
-}
-
-$("go").onclick=()=>{reset();};
-$("q").addEventListener("keydown",e=>{if(e.key==="Enter")reset();});
-$("mode").onchange=reset;
-$("seenf").onchange=reset;
-$("markf").onchange=reset;$("libf").onchange=reset;
+  feedEl.innerHTML="";
+  loadMore();}
+let serverQ="";
+function applyClientSearch(needle){
+  needle=(needle||"").trim().toLowerCase();
+  let shown=0;
+  Array.from(feedEl.children).forEach(sec=>{
+    if(sec.classList.contains("endcard")){
+      sec.style.display=needle?"none":"";return;}
+    const it=items[+sec.dataset.idx];if(!it)return;
+    const hay=(it.title+" "+(it.source||"")).toLowerCase();
+    const hit=!needle||hay.indexOf(needle)>=0;
+    sec.style.display=hit?"":"none";
+    if(hit)shown++;});
+  const order=visibleOrder();
+  if(cur<0||order.indexOf(cur)<0){
+    if(order.length){cur=order[0];render(0,false);activate(cur);}}
+  else render(0,false);
+  if(needle&&shown===0)toast("没有找到相关视频");}
+$("q").addEventListener("input",()=>{
+  const val=$("q").value;
+  if(!val.trim()&&serverQ){serverQ="";reset();return;}
+  applyClientSearch(val);});
+$("q").addEventListener("keydown",e=>{
+  if(e.key==="Enter"){e.preventDefault();serverQ=$("q").value.trim();reset();}
+  if(e.key==="Escape"){$("q").value="";clearSearch();}});
+function clearSearch(){
+  if(serverQ){serverQ="";reset();}
+  else applyClientSearch("");}
+function syncRandBtn(){
+  const on=$("mode").value==="random";
+  $("randtoggle").textContent=on?"随机顺序：开":"随机顺序：关";
+  lsSet("vidlibFeedRandom",on?"1":"0");}
+function saveFilters(){
+  lsSet("vidlibFeedMode",$("mode").value);
+  lsSet("vidlibFeedSeen",$("seenf").value);
+  lsSet("vidlibFeedMark",$("markf").value);
+  lsSet("vidlibFeedSrc",$("srcf").value);
+  lsSet("vidlibFeedLib",$("libf").value);}
+function restoreFilters(){
+  const set=(id,key)=>{const v=lsGet(key,null);
+    if(v!==null){const el=$(id);if(el)el.value=v;}};
+  set("markf","vidlibFeedMark");
+  set("libf","vidlibFeedLib");
+  $("mode").value=lsGet("vidlibFeedRandom","1")==="0"?"new":"random";
+  syncRandBtn();}
+$("go").onclick=()=>{saveFilters();reset();};
+$("mode").onchange=()=>{syncRandBtn();saveFilters();reset();};
+$("randtoggle").onclick=()=>{$("mode").value=$("mode").value==="random"?"new":"random";syncRandBtn();saveFilters();reset();};
+$("seenf").onchange=()=>{saveFilters();reset();};
+$("markf").onchange=()=>{saveFilters();reset();};
+$("srcf").onchange=()=>{saveFilters();reset();};
+$("libf").onchange=()=>{saveFilters();reset();};
+document.addEventListener("keydown",e=>{
+  if(e.repeat)return;
+  if(e.ctrlKey||e.metaKey||e.altKey)return;
+  const ae=document.activeElement;
+  if(ae&&/INPUT|TEXTAREA|SELECT/.test(ae.tagName))return;
+  const k=e.key;
+  if(k==="ArrowDown"){e.preventDefault();tryMove(1,false);return;}
+  if(k==="ArrowUp"){e.preventDefault();tryMove(-1,false);return;}
+  const lk=k.toLowerCase();
+  if(lk!=="z"&&lk!=="x")return;
+  const sec=slideEl(cur);if(!sec)return;
+  if(lk==="z"){const b=sec.querySelector(".act.like");if(b)b.click();}
+  else{const b=sec.querySelector(".act.dislike");if(b)b.click();}});
 document.addEventListener("visibilitychange",()=>{
   if(document.hidden){const v=slideVideo(cur);
     if(v&&!v.paused)v.pause();}});
-pruneStore();
+restoreFilters();
+refreshRouteSeg();
+syncMuteButtons();
 loadMore();
 </script>
 </body></html>
@@ -5150,9 +8651,12 @@ def page_hub(params, base_href=""):
         ).fetchall()
     libbits = "、".join(
         "%s（%d）" % (_esc(l["name"]), l["n"]) for l in vlibs) or "默认库"
+    _mb = _musbatch() or {}
+    music_local_n = len(_mb.get("items") or [])
     music_suffix = ""
-    if music_recent:
-        music_suffix = " · 最近：%s" % _esc(music_recent["title"])
+    if _mb.get("zip"):
+        music_suffix = " · 本地包 %s" % _esc(
+            _mb["zip"].rsplit("/", 1)[-1])
     cards = (
         '<a class="card" href="wall?kind=video">'
         '<span class="t">🎬 视频</span>'
@@ -5180,10 +8684,160 @@ def page_hub(params, base_href=""):
         '<div class="m">主题库、文件类别、DAV、补传、清理</div></a>'
     ) % (counts.get("video", 0), libbits, counts.get("image", 0),
          counts.get("novel", 0), counts.get("file", 0),
-         counts.get("music", 0), music_suffix)
+         music_local_n, music_suffix)
     body = ('<div class="topbar"><h1>资源库</h1></div>'
             '<div class="grid">' + cards + "</div>")
     return _page("资源库", body, base_href=base_href)
+
+
+
+def _vn_wrap(body, base_href):
+    vn = base_href + "images/viewnow/"
+    vn_json = json.dumps(vn)
+    html = (
+        '<div style="display:flex;gap:8px;margin-bottom:12px">'
+        '<button type="button" id="tabvn" class="btn">收藏美图</button>'
+        '<button type="button" id="tabown" class="btn ghost">资源库图片</button>'
+        '<a class="btn ghost" href="images/batch">随机批次</a>'
+        '<a class="btn ghost" href="images/od">OD 图片包</a></div>'
+        '<div id="vnsec">'
+        '<div id="vnfolders" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px"></div>'
+        '<div id="vncount" style="margin-bottom:10px;font-size:13px"></div>'
+        '<div class="grid" id="vngrid"></div>'
+        '<div id="vnempty" class="muted" style="display:none">暂无图片。</div>'
+        '</div>'
+        '<div id="vnLb" style="display:none;position:fixed;inset:0;'
+        'background:rgba(5,6,10,.95);z-index:70;flex-direction:column;'
+        'align-items:center;justify-content:center;padding:14px">'
+        '<img id="vnLbImg" style="max-width:96vw;max-height:80vh;'
+        'object-fit:contain;border-radius:10px">'
+        '<div style="margin-top:12px;display:flex;gap:8px;align-items:center;'
+        'flex-wrap:wrap;justify-content:center">'
+        '<button type="button" id="vnPrev">← 上一张</button>'
+        '<span id="vnCap" style="color:#c8cfdd;font-size:13px"></span>'
+        '<button type="button" id="vnFav">收藏</button>'
+        '<button type="button" id="vnFull">原图</button>'
+        '<button type="button" id="vnNext">下一张 →</button>'
+        '<button type="button" class="ghost" id="vnClose">关闭</button>'
+        '</div></div>'
+    )
+    js = (
+        '<script>const VN=' + vn_json + ';'
+        'let vnItems=[],vnIdx=0,vnFolder="";'
+        'const vnGrid=document.getElementById("vngrid");'
+        'const vnLb=document.getElementById("vnLb");'
+        'const vnImg=document.getElementById("vnLbImg");'
+        'function vnPost(p,b){fetch(VN+p,{method:"POST",'
+        'headers:{"Content-Type":"application/json"},'
+        'body:JSON.stringify(b)}).catch(function(){});}'
+        'async function vnLoad(){'
+        'try{const st=await (await fetch(VN+"api/stats")).json();'
+        'const fc=document.getElementById("vnfolders");'
+        'let h=\'<button type="button" class="btn" data-f="">全部 \'+(st.total||0)+\'</button>\';'
+        '(st.folders||[]).forEach(function(f){'
+        'h+=\'<button type="button" class="btn ghost" data-f="\'+f.folder+\'">\'+f.folder+\' \'+f.count+\'</button>\';});'
+        'fc.innerHTML=h;'
+        'fc.querySelectorAll("button").forEach(function(b){'
+        'b.onclick=function(){vnFolder=b.dataset.f;vnFetch();};});'
+        '}catch(e){}'
+        'vnFetch();}'
+        'async function vnFetch(){'
+        'const u=VN+"api/images?limit=120"+(vnFolder?("&folder="+encodeURIComponent(vnFolder)):"");'
+        'const d=await (await fetch(u)).json();'
+        'vnItems=d.items||[];'
+        'document.getElementById("vncount").textContent="共 "+(d.total||0)+" 张";'
+        'document.getElementById("vnempty").style.display=vnItems.length?"none":"block";'
+        'vnGrid.innerHTML=vnItems.map(function(it,i){'
+        'return \'<div class="card" data-i="\'+i+\'" style="cursor:pointer"><img class="thumb" loading="lazy" src="\'+VN+\'thumb/\'+it.id+\'" alt=""><span class="t">\'+(it.filename||\'\')+(it.is_fav?\' ★\':\'\')+\'</span></div>\';}).join("");'
+
+
+        'vnGrid.querySelectorAll(".card").forEach(function(el){'
+        'el.onclick=function(){vnOpen(parseInt(el.dataset.i,10));};});}'
+        'function vnShow(){const it=vnItems[vnIdx];if(!it)return;'
+        'vnImg.src=VN+"thumb/"+it.id;'
+        'const pre=new Image();pre.onload=function(){vnImg.src=pre.src;};'
+        'pre.src=VN+"preview/"+it.id;'
+        'document.getElementById("vnCap").textContent="（"+(vnIdx+1)+" / "+vnItems.length+"）"+(it.filename||"");'
+        'document.getElementById("vnFav").textContent=it.is_fav?"取消收藏":"收藏";'
+        'vnPost("api/seen",{ids:[it.id]});}'
+        'function vnOpen(i){vnIdx=i;vnLb.style.display="flex";vnShow();}'
+        'function vnStep(d){if(!vnItems.length)return;'
+        'vnIdx=(vnIdx+d+vnItems.length)%vnItems.length;vnShow();}'
+        'document.getElementById("vnPrev").onclick=function(){vnStep(-1);};'
+        'document.getElementById("vnNext").onclick=function(){vnStep(1);};'
+        'document.getElementById("vnClose").onclick=function(){vnLb.style.display="none";};'
+        'document.getElementById("vnFull").onclick=function(){'
+        'const it=vnItems[vnIdx];if(it)vnImg.src=VN+"img/"+it.id;};'
+        'document.getElementById("vnFav").onclick=function(){'
+        'const it=vnItems[vnIdx];if(!it)return;'
+        'it.is_fav=!it.is_fav;vnPost("api/fav",{ids:[it.id]});'
+        'document.getElementById("vnFav").textContent=it.is_fav?"取消收藏":"收藏";};'
+        'vnLb.addEventListener("click",function(ev){'
+        'if(ev.target===vnLb)vnLb.style.display="none";});'
+        'document.addEventListener("keydown",function(ev){'
+        'if(vnLb.style.display!=="flex")return;'
+        'if(ev.key==="ArrowLeft")vnStep(-1);'
+        'if(ev.key==="ArrowRight")vnStep(1);'
+        'if(ev.key==="Escape")vnLb.style.display="none";});'
+        'document.getElementById("tabvn").onclick=function(){'
+        'document.getElementById("vnsec").style.display="block";'
+        'document.getElementById("ownsec").style.display="none";'
+        'this.classList.remove("ghost");'
+        'document.getElementById("tabown").classList.add("ghost");};'
+        'document.getElementById("tabown").onclick=function(){'
+        'document.getElementById("vnsec").style.display="none";'
+        'document.getElementById("ownsec").style.display="block";'
+        'this.classList.remove("ghost");'
+        'document.getElementById("tabvn").classList.add("ghost");};'
+        'vnLoad();'
+        '</script>'
+    )
+    return html + '<div id="ownsec" style="display:none">' + body + '</div>' + js
+
+
+
+_VN_FRONT_CACHE = {"t": 0.0, "html": None}
+
+
+def _viewnow_frontend(base_href):
+    """Serve viewnow's tuned frontend as the resource-library image page.
+
+    Fetches viewnow's page.html from the local backend, rewrites its API
+    base to the vidlib proxy path, and injects links back to the library.
+    Returns bytes, or None when the backend is unreachable.
+    """
+    import time as _time
+    import urllib.request as _ur
+    now = _time.time()
+    if _VN_FRONT_CACHE["html"] is not None and now - _VN_FRONT_CACHE["t"] < 60:
+        html = _VN_FRONT_CACHE["html"]
+    else:
+        try:
+            with _ur.urlopen("http://127.0.0.1:19662/", timeout=5) as r:
+                html = r.read().decode("utf-8")
+        except Exception:
+            return None
+        _VN_FRONT_CACHE["html"] = html
+        _VN_FRONT_CACHE["t"] = now
+    base = base_href + "images/viewnow/"
+    html = html.replace(
+        'var BASE = location.pathname.replace(/\/+$/, "") + "/";',
+        "var BASE = " + json.dumps(base) + ";")
+    nav = (
+        '<div style="position:fixed;left:10px;bottom:10px;z-index:999;'
+        'display:flex;gap:6px">'
+        '<a href="' + base_href + '" style="background:#26262b;color:#eee;'
+        'padding:6px 12px;border-radius:999px;font-size:13px;'
+        'text-decoration:none;border:1px solid #3a3a40">\u2190 \u8d44\u6e90\u5e93</a>'
+        '<a href="' + base_href + 'images/library" style="background:#26262b;'
+        'color:#eee;padding:6px 12px;border-radius:999px;font-size:13px;'
+        'text-decoration:none;border:1px solid #3a3a40">\u8d44\u6e90\u5e93\u56fe\u7247</a>'
+        '<a href="' + base_href + 'images/batch" style="background:#26262b;'
+        'color:#eee;padding:6px 12px;border-radius:999px;font-size:13px;'
+        'text-decoration:none;border:1px solid #3a3a40">\u968f\u673a\u6279\u6b21</a></div>')
+    if "</body>" in html:
+        html = html.replace("</body>", nav + "</body>", 1)
+    return html.encode("utf-8")
 
 
 def page_images(params, base_href=""):
@@ -5278,12 +8932,13 @@ def page_images(params, base_href=""):
         '<input type="search" name="q" value="%s" placeholder="搜索标题/标签">'
         '</form>'
         '<a class="btn ghost" href="./">← 资源库</a>'
-        '<a class="btn ghost" href="upload">上传</a></div>'
+        '<a class="btn ghost" href="upload">上传</a>'
+        '<a class="btn" href="%simages">收藏美图</a></div>'
         '<div style="margin-bottom:12px;font-size:13px">共 %d 张</div>'
         '<div class="grid">%s</div>%s%s%s'
-        % (_esc(q), total, "".join(cards) or
+        % (_esc(q), base_href, total, "".join(cards) or
            '<div class="muted">暂无图片。</div>', pager, lb, js))
-    return _page("图片", body, base_href)
+    return _page("资源库图片", body, base_href)
 
 
 _MUSIC_PER_PAGE = 30
@@ -5482,6 +9137,1132 @@ def _music_list(q):
             for r in rows]
 
 
+
+
+
+# ---- OD music zip rotation: one local ZIP at a time, favorites
+# staged locally so they stay playable across rotations ----
+_musbatch_busy = {"busy": False}
+
+def _musbatch_path():
+    return os.path.join(DATA_DIR, "zipmeta", "musbatch.json")
+
+def _musbatch():
+    try:
+        with open(_musbatch_path(), encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+def _musbatch_save(batch):
+    os.makedirs(os.path.dirname(_musbatch_path()), exist_ok=True)
+    with open(_musbatch_path(), "w", encoding="utf-8") as f:
+        json.dump(batch, f, ensure_ascii=False)
+
+def _mus_star_dir():
+    d = os.path.join(DATA_DIR, "star_music")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+def _musbatch_build():
+    if _musbatch_busy["busy"]:
+        return
+    _musbatch_busy["busy"] = True
+    try:
+        old = _musbatch() or {}
+        history = list(old.get("history") or [])
+        idx = _odzip_index(ODZIP_DIRS["music"])
+        cands = [z for z in idx["zips"] if (z.get("size") or 0) > 0
+                 and z["path"] not in history[-12:]]
+        if not cands:
+            cands = [z for z in idx["zips"] if (z.get("size") or 0) > 0]
+            history = []
+        if not cands:
+            return
+        queue_old = list(old.get("queue") or [])
+        chosen = None
+        for z in cands:
+            if z["path"] in queue_old:
+                chosen = z
+                break
+        if chosen is None:
+            chosen = random.choice(cands)
+        local = _imgbatch_download(chosen["path"], chosen["size"])
+        meta = _zip_meta_local(chosen["path"], local)
+        key = _zip_key(chosen["path"])
+        exts = ODZIP_EXTS["music"]
+        items = []
+        for i, m in enumerate(meta["members"]):
+            ext = m["name"].rsplit(".", 1)[-1].lower() if "." in m["name"] else ""
+            if ext in exts:
+                items.append({"zid": "%s:%d" % (key, i),
+                              "title": m["name"].rsplit("/", 1)[-1],
+                              "size": m["size"], "ext": ext})
+        if not items:
+            return
+        queue = [z["path"] for z in cands if z["path"] != chosen["path"]]
+        random.shuffle(queue)
+        queue = queue[:3]
+        local_map = {chosen["path"]: local}
+        for path, lf in (old.get("local") or {}).items():
+            if path in queue:
+                local_map[path] = lf
+            elif path != chosen["path"]:
+                try:
+                    os.unlink(lf)
+                except OSError:
+                    pass
+        _musbatch_save({"zip": chosen["path"], "local": local_map,
+                        "items": items, "queue": queue,
+                        "picked_at": time.time(),
+                        "history": (history + [chosen["path"]])[-24:]})
+        def _preload():
+            try:
+                b = _musbatch() or {}
+                q = b.get("queue") or []
+                if not q:
+                    return
+                nxt = q[0]
+                loc = b.get("local") or {}
+                if nxt in loc and os.path.isfile(loc[nxt]):
+                    return
+                size = 0
+                for z in idx["zips"]:
+                    if z["path"] == nxt:
+                        size = z["size"]
+                        break
+                loc[nxt] = _imgbatch_download(nxt, size)
+                b["local"] = loc
+                _musbatch_save(b)
+            except Exception:
+                pass
+        threading.Thread(target=_preload, daemon=True).start()
+    except Exception:
+        pass
+    finally:
+        _musbatch_busy["busy"] = False
+
+def _musbatch_state():
+    batch = _musbatch()
+    if (not batch or not batch.get("items")) and not _musbatch_busy["busy"]:
+        threading.Thread(target=_musbatch_build, daemon=True).start()
+        return {"ok": True, "building": True, "items": [], "unseen": 0,
+                "total": 0, "zip": "", "stars": 0}
+    state = _zip_state_map()
+    items = []
+    unseen = 0
+    for it in batch.get("items") or []:
+        st = state.get(it["zid"]) or {}
+        seen = bool(st.get("seen_at"))
+        if not seen:
+            unseen += 1
+        items.append({"zid": it["zid"], "title": it["title"],
+                      "size": it["size"], "seen": seen,
+                      "star": st.get("mark") == 1})
+    if items and unseen == 0 and not _musbatch_busy["busy"]:
+        threading.Thread(target=_musbatch_build, daemon=True).start()
+    star_items = _mus_stars()
+    have = {it["zid"] for it in items}
+    for it in star_items:
+        if it["zid"] not in have:
+            items.append(it)
+    stars = len(star_items)
+    return {"ok": True, "items": items, "unseen": unseen,
+            "total": len(items),
+            "zip": (batch.get("zip") or "").rsplit("/", 1)[-1],
+            "stars": stars}
+
+
+
+def _mus_lyrics(zid):
+    try:
+        data, _m = _mus_member_range(zid, 0, 524287)
+    except Exception:
+        return ""
+    if not data or len(data) < 10 or not data.startswith(b"ID3"):
+        return ""
+    ver = data[3]
+    pos = 10
+    while pos + 10 <= len(data):
+        fid = data[pos:pos + 4]
+        if not fid.strip(b"\x00"):
+            break
+        raw = data[pos + 4:pos + 8]
+        if ver == 4:
+            size = ((raw[0] & 127) << 21) | ((raw[1] & 127) << 14) | ((raw[2] & 127) << 7) | (raw[3] & 127)
+        else:
+            size = int.from_bytes(raw, "big")
+        body = data[pos + 10:pos + 10 + size]
+        if fid == b"USLT" and len(body) > 4:
+            enc = body[0]
+            rest = body[4:]
+            if enc == 0:
+                txt = rest.decode("latin-1", "ignore")
+                parts = txt.split("\x00", 1)
+            elif enc in (1, 2):
+                txt = rest.decode("utf-16", "ignore")
+                parts = txt.split("\x00", 1)
+            else:
+                txt = rest.decode("utf-8", "ignore")
+                parts = txt.split("\x00", 1)
+            return parts[-1].strip()
+        pos += 10 + size
+    return ""
+
+def _mus_cover_dir():
+    d = os.path.join(DATA_DIR, "muscover")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+def _mus_member_range(zid, start, end):
+    meta, member = _zip_member(zid)
+    if member is None:
+        return None, None
+    ext = member["name"].rsplit(".", 1)[-1].lower() if "." in member["name"] else ""
+    star_path = os.path.join(_mus_star_dir(), zid.replace(":", "_") + "." + ext)
+    if os.path.isfile(star_path):
+        with open(star_path, "rb") as f:
+            f.seek(start)
+            return f.read(end - start + 1), member
+    local = _zip_local_file(meta["path"])
+    if not local:
+        return None, member
+    return b"".join(_zip_stream_local(local, member, start, end)), member
+
+def _mus_sniff_image(data):
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith(b"\x89PNG"):
+        return "image/png"
+    if data.startswith(b"GIF8"):
+        return "image/gif"
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data.startswith(b"BM"):
+        return "image/bmp"
+    return ""
+
+def _mus_parse_id3_cover(data):
+    if len(data) < 10 or not data.startswith(b"ID3"):
+        return b"", ""
+    ver = data[3]
+    pos = 10
+    while pos + 10 <= len(data):
+        fid = data[pos:pos + 4]
+        if not fid.strip(b"\x00"):
+            break
+        raw = data[pos + 4:pos + 8]
+        if ver == 4:
+            size = ((raw[0] & 127) << 21) | ((raw[1] & 127) << 14) | ((raw[2] & 127) << 7) | (raw[3] & 127)
+        else:
+            size = int.from_bytes(raw, "big")
+        body = data[pos + 10:pos + 10 + size]
+        if fid == b"APIC" and body:
+            enc = body[0]
+            z = body.find(b"\x00", 1)
+            if z < 0:
+                return b"", ""
+            mime = body[1:z].decode("latin1", "ignore").lower()
+            rest = body[z + 2:]
+            if enc in (1, 2):
+                dz = rest.find(b"\x00\x00")
+                img = rest[dz + 2:] if dz >= 0 else b""
+            else:
+                dz = rest.find(b"\x00")
+                img = rest[dz + 1:] if dz >= 0 else b""
+            if img:
+                if mime in ("image/jpg", "image/pjpeg"):
+                    mime = "image/jpeg"
+                return img, mime or _mus_sniff_image(img)
+        pos += 10 + size
+    return b"", ""
+
+def _mus_parse_flac_cover(data):
+    if not data.startswith(b"fLaC"):
+        return b"", ""
+    pos = 4
+    while pos + 4 <= len(data):
+        head = data[pos]
+        last = bool(head & 128)
+        btype = head & 127
+        blen = int.from_bytes(data[pos + 1:pos + 4], "big")
+        body = data[pos + 4:pos + 4 + blen]
+        if btype == 6 and len(body) > 8:
+            off = 4
+            mlen = int.from_bytes(body[off:off + 4], "big"); off += 4
+            mime = body[off:off + mlen].decode("latin1", "ignore").lower(); off += mlen
+            dlen = int.from_bytes(body[off:off + 4], "big"); off += 4 + dlen + 16
+            ilen = int.from_bytes(body[off:off + 4], "big"); off += 4
+            img = body[off:off + ilen]
+            if img:
+                return img, mime or _mus_sniff_image(img)
+        pos += 4 + blen
+        if last:
+            break
+    return b"", ""
+
+def _mus_parse_mp4_cover(data):
+    pos = data.find(b"covr")
+    if pos < 4:
+        return b"", ""
+    dpos = data.find(b"data", pos)
+    if dpos < 4:
+        return b"", ""
+    size = int.from_bytes(data[dpos - 4:dpos], "big")
+    img = data[dpos + 12:dpos - 4 + size] if size > 16 else b""
+    if img:
+        return img, _mus_sniff_image(img)
+    return b"", ""
+
+def _mus_extract_cover(zid):
+    meta, member = _zip_member(zid)
+    if member is None:
+        return b"", ""
+    ext = member["name"].rsplit(".", 1)[-1].lower() if "." in member["name"] else ""
+    try:
+        if ext in ("mp3",):
+            head, _m = _mus_member_range(zid, 0, 9)
+            if not head or not head.startswith(b"ID3"):
+                return b"", ""
+            tsize = ((head[6] & 127) << 21) | ((head[7] & 127) << 14) | ((head[8] & 127) << 7) | (head[9] & 127)
+            data, _m = _mus_member_range(zid, 0, min(10 + tsize - 1, 16 * 1024 * 1024))
+            return _mus_parse_id3_cover(data or b"")
+        if ext in ("flac",):
+            data, _m = _mus_member_range(zid, 0, min(member["size"] - 1, 8 * 1024 * 1024))
+            return _mus_parse_flac_cover(data or b"")
+        if ext in ("m4a", "mp4", "m4b", "aac"):
+            if member["size"] > 96 * 1024 * 1024:
+                return b"", ""
+            data, _m = _mus_member_range(zid, 0, member["size"] - 1)
+            return _mus_parse_mp4_cover(data or b"")
+    except Exception:
+        return b"", ""
+    return b"", ""
+
+def _mus_cover_fallback(title):
+    t = (title or "音乐").strip()
+    ch = "♪"
+    for c in t:
+        if c.isalnum():
+            ch = c
+            break
+    h = hashlib.sha1(t.encode("utf-8")).hexdigest()
+    c1 = "#" + h[:6]
+    c2 = "#" + h[6:12]
+    svg = ("<svg xmlns='http://www.w3.org/2000/svg' width='320' height='320'>"
+           "<defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'>"
+           "<stop offset='0' stop-color='%s'/><stop offset='1' stop-color='%s'/>"
+           "</linearGradient></defs><rect width='320' height='320' fill='url(#g)'/>"
+           "<text x='50%%' y='58%%' font-size='150' text-anchor='middle' "
+           "fill='rgba(255,255,255,.92)' font-family='sans-serif'>%s</text></svg>"
+           % (c1, c2, html.escape(ch)))
+    return svg.encode("utf-8"), "image/svg+xml"
+
+
+def _mus_id3_text(zid):
+    out = {}
+    try:
+        head, _m = _mus_member_range(zid, 0, 9)
+        if not head or not head.startswith(b"ID3"):
+            return out
+        tsize = ((head[6] & 127) << 21) | ((head[7] & 127) << 14) | ((head[8] & 127) << 7) | (head[9] & 127)
+        data, _m = _mus_member_range(zid, 0, min(10 + tsize - 1, 1024 * 1024))
+        if not data:
+            return out
+        ver = data[3]
+        pos = 10
+        while pos + 10 <= len(data):
+            fid = data[pos:pos + 4].decode("latin1", "ignore")
+            if not fid.strip("\x00"):
+                break
+            raw = data[pos + 4:pos + 8]
+            size = (((raw[0] & 127) << 21) | ((raw[1] & 127) << 14) | ((raw[2] & 127) << 7) | (raw[3] & 127)) if ver == 4 else int.from_bytes(raw, "big")
+            body = data[pos + 10:pos + 10 + size]
+            if fid in ("TIT2", "TPE1", "TALB") and body:
+                enc = body[0]
+                codec = {0: "latin1", 1: "utf-16", 2: "utf-16-be", 3: "utf-8"}.get(enc, "utf-8")
+                out[fid] = body[1:].decode(codec, "ignore").strip("\x00 ")
+            pos += 10 + size
+    except Exception:
+        pass
+    return out
+
+def _mus_norm(t):
+    return re.sub(r"[^0-9a-z\u4e00-\u9fff\u3040-\u30ff]+", "", (t or "").lower())
+
+def _mus_lookup_cover(zid, title):
+    tags = _mus_id3_text(zid)
+    name = tags.get("TIT2") or title
+    name = re.sub(r"\.(mp3|m4a|flac|wav|ogg|aac)$", "", name, flags=re.I)
+    clean = re.sub(r"[（(\[].*?[)）\]]", " ", name)
+    clean = re.sub("[\u0022\u201c\u201d\u0027\u2018\u2019]", " ", clean)
+    clean = re.sub(r"\s+", " ", clean).strip()
+    artist = tags.get("TPE1") or ""
+    album = tags.get("TALB") or ""
+    term = (clean + " " + artist).strip()
+    if not term:
+        return b""
+    import urllib.parse, urllib.request
+    best = None
+    best_score = 0
+    for country in ("JP", ""):
+        q = {"term": term, "entity": "song", "limit": 8}
+        if country:
+            q["country"] = country
+        url = "https://itunes.apple.com/search?" + urllib.parse.urlencode(q)
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                found = json.load(resp).get("results") or []
+        except Exception:
+            continue
+        for r in found:
+            if not r.get("artworkUrl100"):
+                continue
+            nt, na, nl = _mus_norm(clean), _mus_norm(artist), _mus_norm(album)
+            rt = _mus_norm(r.get("trackName"))
+            ra = _mus_norm(r.get("artistName"))
+            rl = _mus_norm(r.get("collectionName"))
+            score = 0
+            if nt and rt and (nt == rt or nt in rt or rt in nt):
+                score += 3
+            if na and ra and (na == ra or na in ra or ra in na):
+                score += 2
+            if nl and rl and (nl == rl or nl in rl or rl in nl):
+                score += 2
+            if score > best_score:
+                best_score = score
+                best = r
+        if best_score >= 5:
+            break
+    if not best or best_score < 5:
+        return b""
+    art = best["artworkUrl100"].replace("100x100", "320x320")
+    try:
+        req = urllib.request.Request(art, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return resp.read()
+    except Exception:
+        return b""
+
+def _mus_cover(zid):
+    meta, member = _zip_member(zid)
+    title = member["name"].rsplit("/", 1)[-1] if member else "音乐"
+    key = zid.replace(":", "_")
+    jpg = os.path.join(_mus_cover_dir(), key + ".jpg")
+    none = os.path.join(_mus_cover_dir(), key + ".none")
+    if os.path.isfile(jpg):
+        with open(jpg, "rb") as f:
+            return f.read(), "image/jpeg"
+    if os.path.isfile(none):
+        return _mus_cover_fallback(title)
+    img, mime = _mus_extract_cover(zid)
+    if not img:
+        img = _mus_lookup_cover(zid, title)
+        mime = "image/jpeg" if img else ""
+    if not img:
+        try:
+            with open(none, "wb") as f:
+                f.write(b"1")
+        except OSError:
+            pass
+        return _mus_cover_fallback(title)
+    try:
+        from PIL import Image
+        import io
+        im = Image.open(io.BytesIO(img))
+        im = im.convert("RGB")
+        im.thumbnail((320, 320))
+        out = io.BytesIO()
+        im.save(out, "JPEG", quality=82)
+        data = out.getvalue()
+    except Exception:
+        data = img
+        if mime != "image/jpeg":
+            return data, mime or "image/jpeg"
+    try:
+        with open(jpg, "wb") as f:
+            f.write(data)
+    except OSError:
+        pass
+    return data, "image/jpeg"
+
+def _mus_star_toggle(zid):
+    state = _zip_state_map()
+    st = state.get(zid) or {}
+    if st.get("mark") == 1:
+        prefix = zid.replace(":", "_") + "."
+        try:
+            for fn in os.listdir(_mus_star_dir()):
+                if fn.startswith(prefix):
+                    try:
+                        os.unlink(os.path.join(_mus_star_dir(), fn))
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        _zip_state_set(zid, mark=0)
+        return {"ok": True, "star": False}
+    try:
+        meta, member = _zip_member(zid)
+    except Exception:
+        member = None
+    if member is None:
+        return {"ok": False}
+    _zip_ensure(zid, member["name"].rsplit("/", 1)[-1])
+    star_file = zid.replace(":", "_") + "." + member["name"].rsplit(".", 1)[-1].lower()
+    path = os.path.join(_mus_star_dir(), star_file)
+    data, _m = _imgbatch_member_bytes(zid)
+    if data is None:
+        return {"ok": False}
+    with open(path, "wb") as f:
+        f.write(data)
+    _zip_state_set(zid, mark=1)
+    return {"ok": True, "star": True}
+
+
+def _mus_id3_title(path):
+    try:
+        with open(path, "rb") as f:
+            data = f.read(1048576)
+    except OSError:
+        return ""
+    if len(data) < 10 or not data.startswith(b"ID3"):
+        return ""
+    ver = data[3]
+    pos = 10
+    vals = {}
+    while pos + 10 <= len(data):
+        fid = data[pos:pos + 4]
+        if not fid.strip(b"\x00"):
+            break
+        raw = data[pos + 4:pos + 8]
+        if ver == 4:
+            size = ((raw[0] & 127) << 21) | ((raw[1] & 127) << 14) | ((raw[2] & 127) << 7) | (raw[3] & 127)
+        else:
+            size = int.from_bytes(raw, "big")
+        body = data[pos + 10:pos + 10 + size]
+        if fid in (b"TIT2", b"TPE1") and body:
+            codec = {0: "latin-1", 1: "utf-16", 2: "utf-16-be", 3: "utf-8"}.get(body[0], "utf-8")
+            vals[fid.decode("ascii")] = body[1:].decode(codec, "ignore").strip("\x00 ").strip()
+        pos += 10 + size
+    title = vals.get("TIT2") or ""
+    artist = vals.get("TPE1") or ""
+    ext = path.rsplit(".", 1)[-1] if "." in path else ""
+    if artist and title:
+        return "%s - %s.%s" % (artist, title, ext) if ext else "%s - %s" % (artist, title)
+    if title:
+        return "%s.%s" % (title, ext) if ext else title
+    return ""
+
+def _mus_stars():
+    state = _zip_state_map()
+    out = []
+    for zid, st in state.items():
+        if st.get("mark") != 1:
+            continue
+        try:
+            meta, member = _zip_member(zid)
+        except Exception:
+            member = None
+        if member is None:
+            prefix = zid.replace(":", "_") + "."
+            found = None
+            for fn in os.listdir(_mus_star_dir()):
+                if fn.startswith(prefix):
+                    found = fn
+                    break
+            if not found:
+                continue
+            out.append({"zid": zid, "title": (st.get("title") or _mus_id3_title(os.path.join(_mus_star_dir(), found)) or zid.rsplit(":",1)[-1].rsplit("/",1)[-1]),
+                        "size": os.path.getsize(os.path.join(_mus_star_dir(), found)),
+                        "seen": True, "star": True})
+            continue
+        star_file = zid.replace(":", "_") + "." + member["name"].rsplit(".", 1)[-1].lower()
+        if not os.path.isfile(os.path.join(_mus_star_dir(), star_file)):
+            continue
+        out.append({"zid": zid,
+                    "title": member["name"].rsplit("/", 1)[-1],
+                    "size": member["size"], "seen": True, "star": True})
+    out.sort(key=lambda x: x["title"])
+    return out
+
+def page_music_batch(base_href=""):
+    js = (
+        '<script>'
+        'let ap=null,mode=`batch`,items=[],curIdx=-1,autoNext=false,curZip=``;'
+        'const H=document.getElementById(`head`),T=document.getElementById(`tracks`);'
+        'function esc(s){return s.replace(/&/g,`&amp;`).replace(/</g,`&lt;`);}'
+        'function fmt(n){return (n/1048576).toFixed(1)+` MB`;}'
+        'function audioOf(m){return {name:m.title,artist:``,url:m.star?`api/musbatch/starfile/`+m.zid:`api/zipplay/`+m.zid,cover:`api/musbatch/cover/`+m.zid};}'
+        'let prePool={};'
+        'function preloadNext(){for(let k=1;k<=3;k++){const j=curIdx+k;if(j<0||j>=items.length)continue;const m=items[j];if(prePool[m.zid])continue;const a=new Audio();a.preload=`auto`;a.src=m.star?`api/musbatch/starfile/`+m.zid:`api/zipplay/`+m.zid;prePool[m.zid]=a;}for(const z in prePool){if(!items.some(function(x){return x.zid===z;})){prePool[z].removeAttribute(`src`);delete prePool[z];}}}'
+        'function syncConsole(){const m=items[curIdx];document.getElementById(`playPauseBtn`).textContent=`⏸ 暂停`;if(!m)return;document.getElementById(`nowTitle`).textContent=m.title;document.getElementById(`starCurBtn`).textContent=m.star?`♥ 已收藏`:`♡ 收藏当前`;const lb=document.getElementById(`lyricsBox`);lb.textContent=`歌词加载中…`;fetch(`api/musbatch/lyrics/`+m.zid).then(function(r){return r.json();}).then(function(d){lb.textContent=(d&&d.lyrics)?d.lyrics:`（无内嵌歌词）`;}).catch(function(){lb.textContent=`（无内嵌歌词）`;});}'
+        'function build(){if(ap){ap.destroy();}'
+        'ap=new APlayer({container:document.getElementById(`aplayer`),fixed:false,mini:false,autoplay:false,theme:`#e60026`,loop:`all`,order:`list`,preload:`metadata`,listFolded:true,audio:items.map(audioOf)});'
+        'ap.on(`play`,function(){curIdx=ap.list.index;preloadNext();render();syncConsole();const m=items[curIdx];if(m){fetch(`api/odbatch/seen`,{method:`POST`,headers:{"Content-Type":"application/json"},body:JSON.stringify({zids:[m.zid]})});if(`mediaSession` in navigator){navigator.mediaSession.metadata=new MediaMetadata({title:m.title,artist:`本地音乐`,album:`vidlib`,artwork:[{src:`api/musbatch/cover/`+m.zid,sizes:`320x320`,type:`image/jpeg`}]});document.getElementById(`headcover`).src=`api/musbatch/cover/`+m.zid;navigator.mediaSession.playbackState=`playing`;}}});'
+        'ap.on(`pause`,function(){document.getElementById(`playPauseBtn`).textContent=`▶ 播放`;if(`mediaSession` in navigator)navigator.mediaSession.playbackState=`paused`;});'
+        'if(`mediaSession` in navigator){navigator.mediaSession.setActionHandler(`play`,function(){ap.play();});navigator.mediaSession.setActionHandler(`pause`,function(){ap.pause();});navigator.mediaSession.setActionHandler(`previoustrack`,function(){ap.skipBack();});navigator.mediaSession.setActionHandler(`nexttrack`,function(){ap.skipForward();});navigator.mediaSession.setActionHandler(`seekto`,function(e){if(e.seekTime!=null)ap.seek(e.seekTime);});}'
+        'ap.on(`ended`,function(){if(ap.list.index>=items.length-1&&mode===`batch`){autoNext=true;setTimeout(load,1500);}else{const idx=ap.list.index;setTimeout(function(){if(ap&&ap.list.index===idx&&ap.audio.paused){ap.skipForward();ap.play();}},800);}});'
+        'render();}'
+        'function render(){T.innerHTML=items.map(function(m,i){'
+        'const on=i===curIdx;'
+        'return `<tr data-i="`+i+`" style="cursor:pointer;`+(on?`background:#2a1620;`:``)+`">'
+        '<td style="padding:9px 8px;color:`+(on?`#e60026`:`#8b94a7`)+`;width:36px;text-align:right">`+(on?`▶`:(i+1))+`</td>'
+        '<td style="padding:6px 4px;width:52px"><img src="api/musbatch/cover/`+m.zid+`" loading="lazy" alt="" style="width:40px;height:40px;object-fit:cover;border-radius:6px;display:block;background:#232a3a"></td>'
+        '<td style="padding:9px 8px;min-width:0"><div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:`+(on?`#fff`:`#e8ebf1`)+`">`+esc(m.title)+`</div></td>'
+        '<td style="padding:9px 8px;color:#8b94a7;width:76px;font-size:12.5px">`+fmt(m.size)+`</td>'
+        '<td data-heart="`+m.zid+`" title="收藏" style="padding:9px 8px;width:52px;text-align:center;cursor:pointer;font-size:18px;color:`+(m.star?`#e60026`:`#5b6478`)+`">`+(m.star?`♥`:`♡`)+`</td></tr>`;}).join(``);'
+        'T.querySelectorAll(`tr[data-i]`).forEach(function(r){r.onclick=function(){ap.list.switch(+r.dataset.i);ap.play();};});'
+        'T.querySelectorAll(`[data-heart]`).forEach(function(h){h.onclick=async function(e){e.stopPropagation();const zid=h.dataset.heart;const r=await (await fetch(`api/musbatch/star`,{method:`POST`,headers:{"Content-Type":"application/json"},body:JSON.stringify({zid:zid})})).json();const m=items.find(function(x){return x.zid===zid;});if(m)m.star=!!r.star;if(mode===`stars`&&!r.star){const idx=items.findIndex(function(x){return x.zid===zid;});if(idx>=0&&idx!==curIdx){items.splice(idx,1);if(idx<curIdx)curIdx--;build();return;}}render();const d=await (await fetch(`api/musbatch/state`)).json();if(mode===`batch`)H.textContent=d.zip+` · 共 `+d.total+` 首 · 未播 `+d.unseen+` · 收藏 `+d.stars;};});}'
+        'async function load(){const d=await (await fetch(`api/musbatch/state`)).json();'
+        'if(d.building){H.textContent=`正在准备本地音乐包…`;setTimeout(load,3000);return;}'
+        'if(autoNext&&d.zip===curZip&&d.unseen===0){H.textContent=`本包播完，正在换下一包…`;setTimeout(load,3000);return;}items=d.items||[];curIdx=-1;curZip=d.zip;H.textContent=d.zip+` · 共 `+d.total+` 首 · 未播 `+d.unseen+` · 收藏 `+d.stars;if(items.length)document.getElementById(`headcover`).src=`api/musbatch/cover/`+items[0].zid;build();if(autoNext){autoNext=false;if(items.length)ap.play();}'
+        'if(d.unseen===0&&d.total){H.textContent=`本包播完，正在换下一包…`;setTimeout(load,3000);}}'
+        'async function showStars(){const d=await (await fetch(`api/musbatch/stars`)).json();items=d.items||[];curIdx=-1;H.textContent=`我喜欢的音乐 · 共 `+items.length+` 首`;if(items.length)document.getElementById(`headcover`).src=`api/musbatch/cover/`+items[0].zid;build();}'
+        'document.getElementById(`playPauseBtn`).onclick=function(){if(!ap)return;if(ap.audio.paused){if(curIdx<0&&items.length)ap.list.switch(0);ap.play();}else ap.pause();};'
+        'document.getElementById(`starCurBtn`).onclick=async function(){const m=items[curIdx];if(!m)return;const r=await (await fetch(`api/musbatch/star`,{method:`POST`,headers:{"Content-Type":"application/json"},body:JSON.stringify({zid:m.zid})})).json();m.star=!!r.star;syncConsole();render();};'
+        'document.getElementById(`prevBtn`).onclick=function(){if(ap){ap.skipBack();ap.play();}};'
+        'document.getElementById(`nextBtn`).onclick=function(){if(ap){ap.skipForward();ap.play();}};'
+        'load();'
+        '</script>')
+    body = (
+        '<div class="panel" style="display:flex;gap:18px;align-items:center">'
+        '<img id="headcover" alt="" style="width:120px;height:120px;flex:none;border-radius:12px;object-fit:cover;background:linear-gradient(135deg,#e60026,#7a0c1d)">'
+        '<div style="min-width:0;flex:1">'
+        '<h2 id="nowTitle" style="margin:0 0 6px;font-size:20px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">未播放</h2>'
+        '<div id="head" style="font-size:13px;color:#8b94a7;margin-bottom:12px">加载中…</div>'
+        '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">'
+        '<button type="button" id="prevBtn">⏮ 上一首</button>'
+        '<button type="button" id="playPauseBtn" style="background:#e60026">▶ 播放</button>'
+        '<button type="button" id="nextBtn">下一首 ⏭</button>'
+        '<button type="button" id="starCurBtn">♡ 收藏当前</button>'
+        ''
+        '</div>'
+        '</div></div>'
+        '<div class="panel" style="padding:0;overflow:hidden">'
+        '<div id="aplayer"></div>'
+        '<div id="lyricsBox" style="white-space:pre-wrap;font-size:14px;line-height:1.7;color:#c6cdd9;max-height:220px;overflow:auto;padding:12px 16px;border-bottom:1px solid #242c3f">歌词将在播放时显示</div>'
+        '<table style="width:100%;border-collapse:collapse;table-layout:fixed">'
+        '<thead><tr style="color:#8b94a7;font-size:12.5px;text-align:left">'
+        '<th style="padding:10px 8px;width:36px"></th><th style="padding:10px 8px;width:52px"></th><th style="padding:10px 8px">标题</th>'
+        '<th style="padding:10px 8px;width:76px">大小</th><th style="padding:10px 8px;width:44px"></th></tr></thead>'
+        '<tbody id="tracks"></tbody></table></div>'
+        '<link rel="stylesheet" href="vendor/APlayer.min.css">'
+        '<style>'
+        '.aplayer{background:#171c27!important;color:#e8ebf1!important;box-shadow:none!important;border:0!important;border-bottom:1px solid #242c3f!important;border-radius:0!important}'
+        '.aplayer .aplayer-info .aplayer-music .aplayer-title{color:#e8ebf1!important}'
+        '.aplayer .aplayer-info .aplayer-music .aplayer-author{color:#8b94a7!important}'
+        '.aplayer .aplayer-info .aplayer-controller .aplayer-time{color:#8b94a7!important}'
+        '.aplayer .aplayer-info .aplayer-controller .aplayer-bar-wrap .aplayer-bar{background:#2c3446!important}'
+        '#tracks tr:hover{background:#1d2536}'
+        '</style>'
+        '<script src="vendor/APlayer.min.js"></script>' + js)
+    return _page("音乐", body, base_href=base_href)
+
+def page_music_od(base_href=""):
+    js = (
+        '<script>'
+        'const Z=document.getElementById(`zips`),T=document.getElementById(`tracks`),'
+        'P=document.getElementById(`player`),N=document.getElementById(`now`);'
+        'let cur=[];'
+        'function fmt(n){return (n/1048576).toFixed(1)+` MB`;}'
+        'async function loadMembers(p){T.innerHTML=`加载中…`;'
+        'const d=await (await fetch(`api/odzip/members?kind=music&path=`+encodeURIComponent(p))).json();'
+        'cur=d.members||[];'
+        'T.innerHTML=cur.map(function(m,i){return `<div style="padding:8px 0;border-bottom:1px solid #333"><a href="#" data-i="`+i+`">`+m.title+`</a> · `+fmt(m.size)+`</div>`;}).join(``)||`无曲目`;'
+        'T.querySelectorAll(`a[data-i]`).forEach(function(a){a.onclick=function(e){e.preventDefault();play(+a.dataset.i);};});}'
+        'function play(i){const m=cur[i];if(!m)return;P.src=`api/zipplay/`+m.zid;N.textContent=`正在播放：`+m.title;P.play();}'
+        'P.onended=function(){const i=cur.findIndex(function(m){return P.src.endsWith(m.zid);});if(i>=0&&i+1<cur.length)play(i+1);};'
+        '(async function(){const d=await (await fetch(`api/odzip/list?kind=music`)).json();'
+        'Z.innerHTML=(d.zips||[]).map(function(z){return `<button type="button" data-p="`+z.path+`">`+z.path.split(`/`).pop()+`</button>`;}).join(``);'
+        'Z.querySelectorAll(`button`).forEach(function(b){b.onclick=function(){loadMembers(b.dataset.p);};});'
+        'if(d.zips&&d.zips.length)loadMembers(d.zips[0].path);})();'
+        '</script>')
+    body = (
+        '<div class="topbar"><h1>OD 音乐包</h1>'
+        '<a class="btn ghost" href="music">← 音乐</a></div>'
+        '<div id="zips" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px"></div>'
+        '<div id="now" style="margin-bottom:8px;font-size:14px">未播放</div>'
+        '<audio id="player" controls preload="none" style="width:100%;margin-bottom:12px"></audio>'
+        '<div id="tracks"></div>' + js)
+    return _page("OD 音乐包", body, base_href=base_href)
+
+
+def page_images_od(base_href=""):
+    js = (
+        '<script>'
+        'const Z=document.getElementById(`zips`),G=document.getElementById(`grid`);'
+        'async function loadMembers(p){G.innerHTML=`加载中…`;'
+        'const d=await (await fetch(`api/odzip/members?kind=images&path=`+encodeURIComponent(p))).json();'
+        'G.innerHTML=(d.members||[]).map(function(m){return `<div class="card" style="cursor:pointer" data-z="`+m.zid+`"><img class="thumb" loading="lazy" src="api/odzip/thumb/`+m.zid+`" alt=""><span class="t">`+m.title+`</span></div>`;}).join(``)||`无图片`;'
+        'G.querySelectorAll(`[data-z]`).forEach(function(c){c.onclick=function(){const lb=document.getElementById(`lb`);document.getElementById(`lbimg`).src=`api/zipplay/`+c.dataset.z;lb.style.display=`flex`;};});}'
+        '(async function(){const d=await (await fetch(`api/odzip/list?kind=images`)).json();'
+        'Z.innerHTML=(d.zips||[]).map(function(z){return `<button type="button" data-p="`+z.path+`">`+z.path.split(`/`).pop()+`</button>`;}).join(``);'
+        'Z.querySelectorAll(`button`).forEach(function(b){b.onclick=function(){loadMembers(b.dataset.p);};});'
+        'if(d.zips&&d.zips.length)loadMembers(d.zips[0].path);})();'
+        '</script>')
+    body = (
+        '<div class="topbar"><h1>OD 图片包</h1>'
+        '<a class="btn ghost" href="images/batch">随机批次</a>'
+        '<a class="btn ghost" href="images">← 图片</a></div>'
+        '<div id="zips" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px"></div>'
+        '<div class="grid" id="grid"></div>'
+        '<div id="lb" style="display:none;position:fixed;inset:0;background:rgba(5,6,10,.95);z-index:60;align-items:center;justify-content:center" onclick="this.style.display=`none`">'
+        '<img id="lbimg" style="max-width:96vw;max-height:92vh" alt=""></div>' + js)
+    return _page("OD 图片包", body, base_href=base_href)
+
+
+
+
+_json_map_caches = {}
+
+
+def _json_map(name):
+    path = os.path.join(DATA_DIR, "zipmeta", name)
+    try:
+        mt = os.path.getmtime(path)
+    except OSError:
+        return {}
+    c = _json_map_caches.setdefault(name, {"mtime": None, "map": {}})
+    if c["mtime"] != mt:
+        try:
+            c["map"] = json.load(open(path, encoding="utf-8"))
+        except Exception:
+            c["map"] = {}
+        c["mtime"] = mt
+    return c["map"]
+
+
+def _novel_pinned():
+    d = _json_map("novel_pinned.json")
+    return set(d) if isinstance(d, list) else set()
+
+
+def page_novel_detail(zid, base_href=""):
+    if zid in _novel_deleted():
+        body = ('<div class="topbar"><a class="btn ghost" '
+                'href="novels">← 小说库</a></div>'
+                '<p>该书已删除（软删除，可恢复）。</p>'
+                '<button type="button" id="nvres">恢复本书</button>'
+                '<script>document.getElementById("nvres").onclick='
+                'async function(){await fetch("api/novelzip/restore",'
+                '{method:"POST",headers:{"Content-Type":"application/json"},'
+                'body:JSON.stringify({zids:[%s]})});'
+                'location.href="novels";};</script>'
+                % json.dumps(zid))
+        return _page("小说详情", body, base_href=base_href)
+    info = _novel_zip_info(zid)
+    cat = {c["zid"]: c for c in _novel_catalog()}
+    me = cat.get(zid) or {}
+    tags_map = _json_map("novel_tags.json")
+    tg = tags_map.get(zid) or {}
+    intro = tg.get("summary") or ""
+    if not intro:
+        intro = ((_json_map("novel_intros.json").get(zid) or {})
+                 .get("intro") or "")
+    rd = info.get("read") or {}
+    pct = rd.get("percent") or 0
+    chs = info.get("chapters") or []
+    badges = []
+    for lab, val in (("完结状态", tg.get("completion")),
+                     ("结局", tg.get("ending_type"))):
+        if val:
+            badges.append('<span class="dt-badge">%s · %s</span>'
+                          % (lab, _esc(val)))
+    if tg.get("meat_pct") is not None:
+        badges.append('<span class="dt-badge">成人占比约 %d%%</span>'
+                      % tg["meat_pct"])
+    elif tg.get("meat_plot_ratio"):
+        badges.append('<span class="dt-badge">肉剧比 · %s</span>'
+                      % _esc(tg["meat_plot_ratio"]))
+    if tg.get("writing_level"):
+        badges.append('<span class="dt-badge">文笔 · %s</span>'
+                      % _esc(tg["writing_level"]))
+    if tg.get("refused"):
+        badges.append('<span class="dt-badge">AI拒答 · 词频关键词'
+                      '</span>')
+    nm = _novel_norm_all().get(zid) or {}
+    us = _novel_user().get(zid) or {}
+    for lab, val in (("题材", "/".join(nm.get("genres") or [])),
+                     ("时代", nm.get("era")),
+                     ("视角", nm.get("pov")),
+                     ("感情线", nm.get("meat")),
+                     ("篇幅", nm.get("band_label"))):
+        if val:
+            badges.append('<span class="dt-badge">%s · %s</span>'
+                          % (lab, _esc(val)))
+    if not (tg.get("tags") or []):
+        badges.append('<span class="dt-badge">未分类</span>')
+    chips = "".join('<span class="dt-chip">%s</span>' % _esc(t)
+                    for t in (tg.get("tags") or []))
+    caut = tg.get("cautions") or []
+    caut_chips = "".join(
+        '<span class="dt-chip neg">%s</span>' % _esc(t)
+        for t in caut)
+    kw_parts = []
+    st_chips = "".join('<span class="dt-chip">%s</span>' % _esc(t)
+                       for t in (tg.get("style_tags") or []))
+    if st_chips:
+        kw_parts.append('<div class="dt-kw"><span class="dt-kwl">'
+                        '文风</span>%s</div>' % st_chips)
+    mt = tg.get("metrics") or {}
+    if mt:
+        kw_parts.append(
+            '<div class="dt-kw"><span class="dt-kwl">数据</span>'
+            '<span class="dt-chip">对话占比 %s%%</span>'
+            '<span class="dt-chip">平均句长 %s 字</span>'
+            '<span class="dt-chip">章均 %s 字</span></div>'
+            % (mt.get("dlg_pct"), mt.get("avg_sent"),
+               mt.get("avg_chap")))
+    if chips:
+        kw_parts.append('<div class="dt-kw"><span class="dt-kwl">'
+                        '吸引点</span>%s</div>' % chips)
+    if caut_chips:
+        kw_parts.append('<div class="dt-kw"><span class="dt-kwl">'
+                        '负面/小众</span>%s</div>' % caut_chips)
+    caut_html = "".join(kw_parts)
+    chap_links = "".join(
+        '<a class="dt-chap" href="novels/read/%s?ch=%d">%s</a>'
+        % (zid, i, _esc(c["t"])) for i, c in enumerate(chs))
+    similar = _novel_similar(zid, 6)
+    dup_group = None
+    for g in _novel_dup_groups(
+            [{"zid": c["zid"], "title": c["title"],
+              "author": c.get("author") or "",
+              "chars": c.get("chars") or 0,
+              "nch": c.get("nch") or 0} for c in cat.values()]):
+        if g["_dup_n"] > 1 and any(
+                m["zid"] == zid for m in g["_dup_members"]):
+            dup_group = g
+            break
+    def _cards(lst):
+        return "".join(
+            '<a class="dt-card" href="novels/detail/%s">'
+            '<span class="dt-ct">%s</span>'
+            '<span class="dt-cm">%s · %s · %d 章</span></a>'
+            % (c["zid"], _esc(c["title"]),
+               _esc(c.get("author") or c.get("cat") or ""),
+               _fmt_wchars(c["chars"]), c["nch"]) for c in lst)
+    rel_html = ""
+    if similar:
+        rel_html += ("<h2 class=\"dt-h\">相似推荐</h2>"
+                     '<div class="dt-grid">%s</div>'
+                     % _cards(similar))
+    if dup_group:
+        others = [m for m in dup_group["_dup_members"]
+                  if m["zid"] != zid]
+        if others:
+            rel_html += ("<h2 class=\"dt-h\">同名其他版本（×%d）</h2>"
+                         '<div class="dt-grid">%s</div>'
+                         % (dup_group["_dup_n"], _cards(others)))
+    star = 1 if rd.get("star") else 0
+    css = ('<style>'
+           '.dt-wrap{max-width:860px;margin:0 auto;padding:0 4px}'
+           '.dt-head{background:#171d2b;border:1px solid #26304a;'
+           'border-radius:14px;padding:16px;margin:10px 0}'
+           '.dt-title{font-size:21px;line-height:1.4;margin:0 0 8px}'
+           '.dt-meta{display:grid;grid-template-columns:1fr 1fr;'
+           'gap:4px 14px;font-size:13px;color:#9fb0c8}'
+           '.dt-badge{display:inline-block;border:1px solid #33415f;'
+           'border-radius:999px;padding:3px 11px;margin:8px 6px 0 0;'
+           'font-size:12.5px;color:#c8d6ee}'
+           '.dt-chip{display:inline-block;background:#232d44;'
+           'border-radius:8px;padding:3px 10px;margin:8px 6px 0 0;'
+           'font-size:12.5px;color:#dbe4f2}'
+           '.dt-sum{background:#141a28;border:1px solid #26304a;'
+           'border-radius:14px;padding:18px;margin:12px 0;'
+           'line-height:2.05;font-size:15.5px}'
+           '.dt-sum p{margin:0 0 .85em}'
+           '.dt-sum p:last-child{margin:0}'
+           '.dt-open{background:#141a28;border:1px solid '
+           '#26304a;border-radius:14px;padding:18px;'
+           'margin:12px 0;line-height:2.0;font-size:15px;'
+           'white-space:pre-wrap}'
+           '.dt-kw{margin-top:8px}.dt-kwl{color:#93a5c0;'
+           'font-size:12.5px;margin-right:8px}'
+           '.dt-chip.neg{background:#3a2a2a;color:#e8b26a}'
+           '.dt-acts{display:flex;gap:10px;margin:14px 0}'
+           '.dt-acts a,.dt-acts button{min-height:44px;display:flex;'
+           'align-items:center;padding:0 18px}'
+           '.dt-bar{display:block;height:6px;background:#232d44;'
+           'border-radius:3px;margin:10px 0;overflow:hidden}'
+           '.dt-bar i{display:block;height:100%;background:#5b8def}'
+           '.dt-h{font-size:16px;margin:20px 0 10px}'
+           '.dt-chaps{display:grid;grid-template-columns:'
+           'repeat(auto-fill,minmax(160px,1fr));gap:6px;'
+           'max-height:340px;overflow-y:auto;padding:8px;'
+           'background:#121826;border:1px solid #26304a;'
+           'border-radius:12px}'
+           '.dt-chap{font-size:12.5px;background:#1b2336;'
+           'border-radius:8px;padding:8px 10px;text-decoration:none;'
+           'color:#c8d6ee;white-space:nowrap;overflow:hidden;'
+           'text-overflow:ellipsis}'
+           '.dt-grid{display:grid;grid-template-columns:'
+           'repeat(auto-fill,minmax(240px,1fr));gap:8px}'
+           '.dt-card{display:block;background:#171d2b;border:1px '
+           'solid #26304a;border-radius:12px;padding:12px;'
+           'text-decoration:none}'
+           '.dt-ct{display:block;color:#eef2f8;font-size:14.5px;'
+           'margin-bottom:4px}'
+           '.dt-cm{display:block;color:#93a5c0;font-size:12.5px}'
+           '@media (max-width:560px){.dt-meta{grid-template-'
+           'columns:1fr}.dt-chaps{grid-template-columns:1fr 1fr}}'
+           '</style>')
+    _ust = us.get("status") or ""
+    if not _ust:
+        if pct >= 99.5:
+            _ust = "finished"
+        elif pct:
+            _ust = "reading"
+        else:
+            _ust = "unread"
+    rate_row = (
+        '<div class="dt-acts"><span class="muted">我的评分</span>'
+        '<span>%s</span>'
+        '<select id="nvstatus">%s</select></div>'
+        % ("".join(
+            '<button type="button" class="ghost nvrate-b" '
+            'data-r="%d">%s</button>'
+            % (r, "★" if r <= (us.get("rating") or 0) else "☆")
+            for r in range(1, 6)),
+           "".join(
+            '<option value="%s"%s>%s</option>'
+            % (k, " selected" if _ust == k else "",
+               NOVEL_USER_STATUS_LABEL[k])
+            for k in NOVEL_USER_STATUSES)))
+    body = (
+        '<div class="topbar"><a class="btn ghost" href="novels">'
+        '← 小说库</a></div><div class="dt-wrap">'
+        '<div class="dt-head"><h1 class="dt-title">%s</h1>'
+        '<div class="dt-meta"><span>作者：%s</span>'
+        '<span>分类：%s</span><span>字数：%s</span>'
+        '<span>章节：%d 章</span><span>编码：%s</span>%s</div>'
+        '<div>%s</div>%s%s</div>'
+        '<div class="dt-sum">%s</div>'
+        '<div class="dt-acts"><a class="btn" '
+        'href="novels/read/%s">%s</a>'
+        '<button type="button" class="ghost" id="dstar">%s</button>'
+        '</div>%s'
+        '<h2 class="dt-h">章节目录（%d 章）</h2>'
+        '<div class="dt-chaps">%s</div>%s</div>%s'
+        '<script>let STAR=%d;const SB=document.getElementById('
+        '"dstar");SB.onclick=async function(){STAR=STAR?0:1;'
+        'SB.textContent=STAR?"★ 已收藏":"☆ 收藏";await fetch('
+        '"api/novelzip/star",{method:"POST",headers:'
+        '{"Content-Type":"application/json"},body:JSON.stringify('
+        '{zid:%s,star:STAR,title:%s})});};'
+        'document.querySelectorAll(".nvrate-b").forEach(function(b){'
+        'b.onclick=async function(){'
+        'await fetch("api/novelzip/rate",{method:"POST",'
+        'headers:{"Content-Type":"application/json"},'
+        'body:JSON.stringify({zid:%s,rating:parseInt(b.dataset.r,10)})});'
+        'location.reload();};});'
+        'var NS=document.getElementById("nvstatus");'
+        'if(NS){NS.onchange=async function(ev){'
+        'await fetch("api/novelzip/status",{method:"POST",'
+        'headers:{"Content-Type":"application/json"},'
+        'body:JSON.stringify({zid:%s,status:ev.target.value})});'
+        'location.reload();};}</script>'
+        % (_esc(info["title"]), _esc(me.get("author") or "不详"),
+           _esc(me.get("cat") or ""), _fmt_wchars(me.get("chars") or 0),
+           len(chs), _esc(info.get("encoding") or ""),
+           ('<span>已读 %.0f%%</span>' % pct) if pct else "",
+           "".join(badges), caut_html,
+           ('<span class="dt-bar"><i style="width:%.0f%%"></i>'
+            '</span>' % min(100, pct)) if pct else "",
+           ("".join("<p>%s</p>" % _esc(x + "。")
+                    for x in intro.replace("。", "\n").split("\n")
+                    if x.strip()) if intro else "暂无简介"), zid,
+           "继续阅读" if pct else "开始阅读",
+           "★ 已收藏" if star else "☆ 收藏",
+           rate_row,
+           len(chs), chap_links, rel_html, css, star,
+           json.dumps(zid), json.dumps(info["title"]),
+           json.dumps(zid), json.dumps(zid)))
+    _opening = _novel_opening_text(zid)
+    if _opening:
+        _op_html = ('<h2 class="dt-h">开头预览</h2>'
+                    '<div class="dt-open">%s</div>'
+                    % _esc(_opening))
+        body = body.replace('</div><div class="dt-acts">',
+                            '</div>' + _op_html +
+                            '<div class="dt-acts">', 1)
+    return _page(info["title"], body, base_href=base_href)
+
+
+def page_novelzip_reader(zid, base_href=""):
+    if zid in _novel_deleted():
+        body = ('<div class="topbar"><a class="btn ghost" '
+                'href="novels">\u2190 \u5c0f\u8bf4\u5e93</a></div>'
+                '<p>\u8be5\u4e66\u5df2\u5220\u9664\uff08\u8f6f\u5220\u9664\uff0c\u53ef\u6062\u590d\uff09\u3002</p>'
+                '<button type="button" id="nvres">\u6062\u590d\u672c\u4e66</button>'
+                '<script>document.getElementById("nvres").onclick='
+                'async function(){await fetch("api/novelzip/restore",'
+                '{method:"POST",headers:{"Content-Type":"application/json"},'
+                'body:JSON.stringify({zids:[%s]})});'
+                'location.reload();};</script>'
+                % json.dumps(zid))
+        return _page("\u5c0f\u8bf4\u9605\u8bfb", body, base_href=base_href)
+    _cat = {c["zid"]: c for c in _novel_catalog()}
+    _me = _cat.get(zid) or {}
+    _chars = _me.get("chars") or 0
+    _band, _band_label = _novel_length_band(_chars)
+    _jump_html = ""
+    if _band == "xlong":
+        _jump_html = ('<input type="number" id="chjump" min="1" '
+                      'style="width:76px" placeholder="章">'
+                      '<button type="button" class="ghost" '
+                      'id="chgo">跳章</button>')
+    js = (
+        '<script>'
+        'const ZID=' + json.dumps(zid) + ';const BAND=' + json.dumps(_band) + ';const BANDLABEL=' + json.dumps(_band_label) + ';let CH=[],CUR=0,TOTAL=0,FS=19,STAR=0,BOOK=null,ENC="utf-8",DIRECT=null;'
+        'try{FS=parseInt(localStorage.getItem("novelFont")||"19",10)||19;}catch(e){}'
+        'const NOV=document.getElementById("novel");'
+        'function applyFs(){NOV.style.fontSize=FS+"px";}'
+        'document.getElementById("fdec").onclick=function(){FS=Math.max(14,FS-1);applyFs();try{localStorage.setItem("novelFont",FS);}catch(e){}};'
+        'document.getElementById("finc").onclick=function(){FS=Math.min(30,FS+1);applyFs();try{localStorage.setItem("novelFont",FS);}catch(e){}};'
+        'const SB=document.getElementById("starbtn");'
+        'function showStar(){SB.textContent=STAR?"★ 已收藏":"☆ 收藏";}'
+        'SB.onclick=async function(){STAR=STAR?0:1;showStar();await fetch("api/novelzip/star",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({zid:ZID,star:STAR,title:document.getElementById("bkTitle").textContent})});};'
+        'function renderCh(i,txt,frac){NOV.innerHTML="";const h=document.createElement("h2");h.textContent=CH[i].t;h.style.fontSize="1.25em";NOV.appendChild(h);'
+        'txt.split(/\\n+/).forEach(function(pa){if(!pa.trim())return;const p=document.createElement("p");p.textContent=pa;p.style.margin="0 0 .9em";p.style.textIndent="2em";NOV.appendChild(p);});'
+        'if(frac&&frac>0){const y=frac*(document.documentElement.scrollHeight-window.innerHeight);window.scrollTo(0,Math.max(0,y));}else window.scrollTo(0,0);saveProg(frac||0);}'
+        'async function loadCh(i,frac){if(i<0||i>=CH.length)return;CUR=i;'
+        'document.getElementById("chsel").value=String(i);'
+        'if(BOOK!==null){renderCh(i,BOOK.slice(CH[i].o,CH[i].e),frac);return;}'
+        'const r=await fetch("api/novelzip/"+ZID+"/chapter?i="+i);'
+        'const j=await r.json();if(!j.ok){NOV.textContent=j.message||"加载失败";return;}'
+        'if(BOOK!==null){renderCh(i,BOOK.slice(CH[i].o,CH[i].e),frac);return;}'
+        'renderCh(i,j.text,frac);}'
+        'function setBadge(t,c){const b=document.getElementById("srcbadge");if(b){b.textContent=t;b.style.color=c;}}'
+        'async function bgBook(){if(!DIRECT||!DIRECT.url){setBadge("本地","#e8b26a");return;}'
+        'try{const cache=await caches.open("novel-books-v1");const hit=await cache.match("book:"+ZID);'
+        'let buf;'
+        'if(hit){buf=await hit.arrayBuffer();setBadge("直连·已缓存","#7ee2a0");}'
+        'else{setBadge("直连下载中…","#93a5c0");'
+        'let resp=null;'
+        'if(DIRECT.zip_url&&DIRECT.csize&&window.DecompressionStream){try{'
+        'const zr=await fetch(DIRECT.zip_url,{headers:{Range:"bytes="+DIRECT.lhoff+"-"+Math.min(DIRECT.zsize-1,DIRECT.lhoff+65536+DIRECT.csize)}});'
+        'if(zr.ok){const zb=await zr.arrayBuffer();const dv=new DataView(zb);'
+        'const hoff=30+dv.getUint16(26,true)+dv.getUint16(28,true);'
+        'const comp=zb.slice(hoff,hoff+DIRECT.csize);'
+        'if(DIRECT.method===8){buf=await new Response(new Blob([comp]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).arrayBuffer();}'
+        'else if(DIRECT.method===0){buf=comp;}'
+        'if(buf&&buf.byteLength!==DIRECT.size)buf=null;}}catch(e){buf=null;}}'
+        'if(!buf){resp=await fetch(DIRECT.url);if(!resp.ok)throw new Error(resp.status);'
+        'const total=parseInt(resp.headers.get("Content-Length")||"0",10)||DIRECT.size||0;'
+        'const reader=resp.body.getReader();const parts=[];let got=0,lastPct=-1;'
+        'while(true){const rd=await reader.read();if(rd.done)break;parts.push(rd.value);got+=rd.value.length;'
+        'if(total){const pct=Math.floor(got/total*100);if(pct!==lastPct){lastPct=pct;setBadge("直连下载中 "+pct+"%","#93a5c0");}}}'
+        'buf=await new Blob(parts).arrayBuffer();'
+        '}try{await cache.put("book:"+ZID,new Response(buf.slice(0)));}catch(e){}'
+        'setBadge("直连","#7ee2a0");}'
+        'BOOK=new TextDecoder(ENC||"utf-8").decode(buf);'
+        '}catch(e){setBadge("本地","#e8b26a");}}'
+        'let saving=false;'
+        'async function saveProg(frac){if(saving||!CH.length)return;saving=true;'
+        'try{const ch=CH[CUR];const off=Math.round(ch.o+(frac||0)*(ch.e-ch.o));const pct=TOTAL>0?Math.min(100,off/TOTAL*100):0;'
+        'await fetch("api/novelzip/progress",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({zid:ZID,chapter:CUR,offset:off,percent:pct,title:document.getElementById("bkTitle").textContent})});}catch(e){}saving=false;}'
+        'let tick=false;window.addEventListener("scroll",function(){if(tick)return;tick=true;setTimeout(function(){tick=false;const mx=document.documentElement.scrollHeight-window.innerHeight;saveProg(mx>0?window.scrollY/mx:0);},1800);});'
+        'document.getElementById("prevch").onclick=function(){loadCh(CUR-1,0);};'
+        'document.getElementById("nextch").onclick=function(){loadCh(CUR+1,0);};'
+        'document.getElementById("chsel").onchange=function(ev){loadCh(parseInt(ev.target.value,10),0);};'
+        'var CG=document.getElementById("chgo");'
+        'if(CG){CG.onclick=function(){var v=parseInt(document.getElementById("chjump").value,10);if(!isNaN(v)&&v>=1&&v<=CH.length)loadCh(v-1,0);};}'
+        '(async function(){applyFs();'
+        'const r=await fetch("api/novelzip/"+ZID);const j=await r.json();'
+        'if(!j.ok){NOV.textContent=j.message||"加载失败";return;}'
+        'document.getElementById("bkTitle").textContent=j.title;document.title=j.title;'
+        'CH=j.chapters;TOTAL=j.char_count||0;STAR=(j.read&&j.read.star)?1:0;showStar();ENC=j.encoding||"utf-8";DIRECT=j.direct||null;'
+        'document.getElementById("nmeta").textContent="共 "+CH.length+" 章 · "+TOTAL+" 字 · "+BANDLABEL+" · 编码 "+(j.encoding||"");'
+        'const sel=document.getElementById("chsel");'
+        'var grp=null;'
+        'CH.forEach(function(c,ix){if(BAND==="xlong"&&ix%100===0){grp=document.createElement("optgroup");grp.label="第"+(ix+1)+"-"+Math.min(CH.length,ix+100)+"章";sel.appendChild(grp);}const o=document.createElement("option");o.value=String(ix);o.textContent=c.t;(grp||sel).appendChild(o);});'
+        'let start=0,frac=0;'
+        'if(j.read){start=Math.min(j.read.chapter||0,CH.length-1);const c=CH[start];frac=c&&c.e>c.o?Math.max(0,Math.min(1,(j.read.offset-c.o)/(c.e-c.o))):0;}'
+        'const qch=parseInt(new URLSearchParams(location.search).get("ch")||"",10);if(!isNaN(qch)&&qch>=0&&qch<CH.length){start=qch;frac=0;}'
+        'if(BAND==="short"){fetch("api/novelzip/"+ZID+"/full").then(function(r){return r.json();}).then(function(j){if(j.ok&&j.text){BOOK=j.text;}loadCh(start,frac).then(function(){bgBook();});}).catch(function(){loadCh(start,frac).then(function(){bgBook();});});}'
+        'else{loadCh(start,frac).then(function(){bgBook();});}})();'
+        '</script>')
+    body = (
+        '<div class="topbar"><a class="btn ghost" href="novels/detail/' + zid + '">← 详情</a>'
+        '<h1 id="bkTitle" style="font-size:17px">加载中…</h1>'
+        '<span id="srcbadge" style="font-size:12px;color:#93a5c0"></span>'
+        '<select id="chsel" style="max-width:44vw"></select>' + _jump_html +
+        '<button type="button" class="ghost" id="fdec">A-</button>'
+        '<button type="button" class="ghost" id="finc">A+</button>'
+        '<button type="button" class="ghost" id="starbtn">☆ 收藏</button></div>'
+        '<div id="nmeta" class="muted" style="margin-bottom:10px"></div>'
+        '<div id="novel" style="font-size:19px;line-height:1.95;max-width:760px;margin:0 auto;color:#dfe5f0"></div>'
+        '<div style="display:flex;gap:10px;justify-content:center;margin:22px 0">'
+        '<button type="button" id="prevch">← 上一章</button>'
+        '<button type="button" id="nextch">下一章 →</button></div>' + js)
+    return _page("小说阅读", body, base_href=base_href)
+
+
+def page_images_batch(base_href=""):
+    js = (
+        '<script>'
+        'const G=document.getElementById(`grid`),H=document.getElementById(`head`);'
+        'let items=[],seenQ=[],seenT=null,mode=`batch`;'
+        'function esc(s){return String(s).replace(/&/g,`&amp;`).replace(/</g,`&lt;`);}'
+        'function layout(){const W=G.clientWidth;if(!W)return;const gap=6,rowH=230;let row=[],rowW=0;function flush(last){if(!row.length)return;const avail=W-gap*(row.length-1);const scale=last?Math.min(1,avail/rowW):avail/rowW;row.forEach(function(c){const w=Math.floor(c.ar*rowH*scale);c.el.style.width=w+`px`;c.el.style.height=Math.floor(rowH*scale)+`px`;});row=[];rowW=0;}'
+        'Array.prototype.forEach.call(G.children,function(el){const ar=parseFloat(el.dataset.ar||`1.333`);const w=ar*rowH;if(rowW+w+gap*row.length>W&&row.length)flush(false);row.push({el:el,ar:ar});rowW+=w;});flush(true);}'
+        'let layoutT=null;function scheduleLayout(){clearTimeout(layoutT);layoutT=setTimeout(layout,120);}'
+        'window.addEventListener(`resize`,scheduleLayout);'
+        'function render(list){G.innerHTML=list.map(function(m){return `<div class="card" data-z="`+m.zid+`" data-ar="`+(m.ar||1.333)+`"><img class="thumb" loading="lazy" src="api/odzip/thumb/`+m.zid+`" alt="" title="`+esc(m.title)+`"><button class="starbtn" data-star="`+m.zid+`" title="收藏">`+(m.star?`★`:`☆`)+`</button>`+(m.seen?`<span class="seendot"></span>`:``)+`</div>`;}).join(``)||`暂无图片`;'
+        'G.querySelectorAll(`[data-z]`).forEach(function(c){c.onclick=function(e){if(e.target.dataset.star)return;openLb(c.dataset.z);};observer.observe(c);});'
+        'G.querySelectorAll(`[data-star]`).forEach(function(b){b.onclick=function(e){e.stopPropagation();toggleStar(b.dataset.star,b);};});layout();}'
+        'async function load(){const d=await (await fetch(`api/odbatch/state`)).json();'
+        'if(d.busy){H.textContent=`正在获取新批次…`;setTimeout(load,2000);return;}'
+        'items=d.items||[];'
+        'H.innerHTML=`本批：`+esc((d.zips||[]).join(`、`))+` · 未看 `+d.unseen+`/`+d.total+` · 收藏 `+d.star.stars+`（待打包 `+d.star.pending+`）`+(d.star.last_pack?` · 上包 `+esc(d.star.last_pack):``);'
+        'render(items);}'
+        'async function toggleStar(zid,btn){const it=items.find(function(x){return x.zid===zid;});const ns=!(it&&it.star);'
+        'await fetch(`api/odbatch/star`,{method:`POST`,headers:{"Content-Type":"application/json"},body:JSON.stringify({zid:zid,star:ns})});'
+        'if(it)it.star=ns;btn.textContent=ns?`★`:`☆`;loadHead();}'
+        'async function loadHead(){const d=await (await fetch(`api/odbatch/state`)).json();H.innerHTML=`本批：`+esc((d.zips||[]).join(`、`))+` · 未看 `+d.unseen+`/`+d.total+` · 收藏 `+d.star.stars+`（待打包 `+d.star.pending+`）`+(d.star.last_pack?` · 上包 `+esc(d.star.last_pack):``);}'
+        'function queueSeen(zid){const it=items.find(function(x){return x.zid===zid;});if(!it||it.seen)return;it.seen=true;seenQ.push(zid);clearTimeout(seenT);seenT=setTimeout(flushSeen,800);}'
+        'async function flushSeen(){if(!seenQ.length)return;const zids=seenQ;seenQ=[];await fetch(`api/odbatch/seen`,{method:`POST`,headers:{"Content-Type":"application/json"},body:JSON.stringify({zids:zids})});'
+        'const unseen=items.filter(function(x){return !x.seen;}).length;loadHead();'
+        'if(mode===`batch`&&unseen===0&&items.length){H.textContent=`本批看完，正在换新批次…`;await fetch(`api/odbatch/rotate`,{method:`POST`});setTimeout(load,1500);}}'
+        'const visible=new Set();'
+        'const observer=new IntersectionObserver(function(es){es.forEach(function(e){const zid=e.target.dataset.z;if(e.isIntersecting)visible.add(zid);else if(visible.has(zid)&&e.boundingClientRect.bottom<=0){visible.delete(zid);queueSeen(zid);}});},{threshold:0});'
+        'window.addEventListener(`scroll`,function(){if(window.innerHeight+window.scrollY>=document.documentElement.scrollHeight-80){visible.forEach(function(z){queueSeen(z);});}},{passive:true});'
+        'let zoom=1,tx=0,ty=0,drag=null;'
+        'function openLb(zid){const lb=document.getElementById(`lb`),im=document.getElementById(`lbimg`);zoom=1;tx=0;ty=0;im.style.transform=``;im.dataset.z=zid;im.src=`api/odzip/thumb/`+zid;lb.style.display=`flex`;const pre=new Image();pre.onload=function(){if(im.dataset.z===zid)im.src=pre.src;};pre.src=`api/odbatch/img/`+zid;queueSeen(zid);}'
+        'document.addEventListener(`keydown`,function(e){if(e.key===`Escape`)document.getElementById(`lb`).style.display=`none`;});'
+        'const lbimg=document.getElementById(`lbimg`);'
+        'lbimg.addEventListener(`wheel`,function(e){e.preventDefault();zoom=Math.max(1,Math.min(20,zoom*(e.deltaY<0?1.15:1/1.15)));if(zoom===1){tx=0;ty=0;}lbimg.style.transform=`translate(`+tx+`px,`+ty+`px) scale(`+zoom+`)`;},{passive:false});'
+        'lbimg.addEventListener(`pointerdown`,function(e){drag={x:e.clientX,y:e.clientY,tx:tx,ty:ty};});'
+        'lbimg.addEventListener(`pointermove`,function(e){if(!drag||zoom<=1)return;tx=drag.tx+e.clientX-drag.x;ty=drag.ty+e.clientY-drag.y;lbimg.style.transform=`translate(`+tx+`px,`+ty+`px) scale(`+zoom+`)`;});'
+        'lbimg.addEventListener(`pointerup`,function(){drag=null;});'
+        'document.getElementById(`rotateBtn`).onclick=async function(){await fetch(`api/odbatch/rotate`,{method:`POST`});setTimeout(load,1500);};'
+        'document.getElementById(`packBtn`).onclick=async function(){await fetch(`api/odbatch/starpack`,{method:`POST`});loadHead();};'
+        'document.getElementById(`starsBtn`).onclick=async function(){if(mode===`stars`){mode=`batch`;load();return;}mode=`stars`;const d=await (await fetch(`api/odbatch/stars`)).json();items=d.items||[];H.textContent=`收藏共 `+items.length+` 张`;render(items);};'
+        'load();'
+        '</script>')
+    body = (
+        '<style>.starbtn{position:absolute;top:6px;right:6px;border:none;background:rgba(0,0,0,.45);color:#ffd54a;font-size:18px;border-radius:8px;cursor:pointer;padding:2px 7px;z-index:3}'
+        '.seendot{position:absolute;top:8px;left:8px;width:9px;height:9px;border-radius:50%;background:#4ade80;z-index:3}'
+        '#grid{display:flex;flex-wrap:wrap;gap:6px;align-items:flex-start}'
+        '.card{position:relative;overflow:hidden;border-radius:8px;background:#1a1a1e;flex:0 0 auto}'
+        '.card img.thumb{width:100%;height:100%;object-fit:cover;display:block}</style>'
+        '<div class="topbar"><h1>图片随机批次</h1>'
+        '<a class="btn ghost" href="images/favlib">收藏美图</a>'
+        '<a class="btn ghost" href="images/od">OD 图片包</a></div>'
+        '<div id="head" style="margin:8px 0;font-size:13px;opacity:.85">加载中…</div>'
+        '<div style="display:flex;gap:6px;margin-bottom:12px">'
+        '<button type="button" id="rotateBtn">换一批</button>'
+        '<button type="button" id="starsBtn">只看收藏</button>'
+        '<button type="button" id="packBtn">立即打包收藏</button></div>'
+        '<div id="grid"></div>'
+        '<div id="lb" style="display:none;position:fixed;inset:0;background:rgba(5,6,10,.95);z-index:60;align-items:center;justify-content:center;overflow:hidden" onclick="if(event.target===this)this.style.display=`none`">'
+        '<img id="lbimg" style="max-width:96vw;max-height:92vh;touch-action:none" alt=""></div>' + js)
+    return _page("图片随机批次", body, base_href=base_href)
+
+
 def page_music(params, base_href=""):
     try:
         page = max(1, int(params.get("page") or "1"))
@@ -5559,6 +10340,7 @@ def page_music(params, base_href=""):
         '</form>'
         '<button type="button" id="mushuffleall">'
         '🔀 随机播放全部</button>'
+        '<a class="btn ghost" href="music/od">OD 音乐包</a>'
         '<a class="btn ghost" href="./">← 资源库</a>'
         '<a class="btn ghost" href="upload">上传</a></div>'
         '<div style="margin-bottom:12px;font-size:13px">'
@@ -5569,6 +10351,61 @@ def page_music(params, base_href=""):
     return _page("音乐", body, extra_head=_MUSIC_CSS,
                  base_href=base_href)
 
+
+_NOVEL_RESTORE_JS = (
+    '<script>document.querySelectorAll(".nvrestore")'
+    '.forEach(function(b){b.onclick=async function(){'
+    'await fetch("api/novelzip/restore",{method:"POST",'
+    'headers:{"Content-Type":"application/json"},'
+    'body:JSON.stringify({zids:[b.dataset.zid]})});'
+    'location.reload();};});</script>')
+
+
+_NOVEL_DELALL_JS = (
+    '<script>'
+    'var DA=document.getElementById("nvdelall");'
+    'if(DA){DA.onclick=async function(){'
+    'var qs=location.search.replace(/^[?]/,"");'
+    'if(!/(^|&)(q|f|genre|era|pov|meat|comp|band|author)=[^&]+/.test(qs)){alert("请先用筛选或搜索限定范围，再删除当前筛选全部。");return;}'
+    'var r=await fetch("api/novelzip/mark-deleted-filter",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({params:qs,preview:true})});'
+    'var j=await r.json();'
+    'if(!j.ok){alert(j.message||"失败");return;}'
+    'if(!j.count){alert("当前筛选没有可删除的书。");return;}'
+    'var ov=document.getElementById("nvdelov");'
+    'if(ov)ov.remove();'
+    'ov=document.createElement("div");'
+    'ov.id="nvdelov";'
+    'ov.style.cssText="position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:80;display:flex;align-items:center;justify-content:center";'
+    'var box=document.createElement("div");'
+    'box.style.cssText="background:#171c27;border:1px solid #3a4a6b;border-radius:12px;max-width:640px;width:92%;max-height:80vh;display:flex;flex-direction:column;padding:16px";'
+    'var h=document.createElement("div");'
+    'h.textContent="将标记删除 "+j.count+" 本（只加墓碑，可恢复，不删文件）：";'
+    'h.style.cssText="font-size:15px;margin-bottom:10px";'
+    'var list=document.createElement("div");'
+    'list.style.cssText="overflow:auto;flex:1;font-size:13.5px;line-height:1.7;color:#c8d0de;white-space:pre-wrap";'
+    'list.textContent=j.titles.join("\n");'
+    'var row=document.createElement("div");'
+    'row.style.cssText="display:flex;gap:10px;margin-top:14px";'
+    'var ok=document.createElement("button");'
+    'ok.textContent="确认删除";'
+    'ok.style.cssText="padding:8px 16px";'
+    'var cancel=document.createElement("button");'
+    'cancel.textContent="取消";'
+    'cancel.style.cssText="padding:8px 16px";'
+    'cancel.onclick=function(){ov.remove();};'
+    'ok.onclick=async function(){'
+    'if(!confirm("再次确认：标记删除 "+j.count+" 本？只加墓碑，可恢复，不删文件。"))return;'
+    'var r2=await fetch("api/novelzip/mark-deleted-filter",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({params:qs,confirm:true})});'
+    'var j2=await r2.json();'
+    'ov.remove();'
+    'alert(j2.ok?("已标记删除 "+j2.marked+" 本。"):(j2.message||"失败"));'
+    'location.reload();};'
+    'row.appendChild(ok);row.appendChild(cancel);'
+    'box.appendChild(h);box.appendChild(list);box.appendChild(row);'
+    'ov.appendChild(box);'
+    'document.body.appendChild(ov);'
+    '};}'
+    '</script>')
 
 _NOVELS_PER_PAGE = 20
 
@@ -5581,12 +10418,28 @@ _NOVELS_CSS = (
     ".nvt{display:block;font-size:15px;line-height:1.45;color:#e8ebf1}"
     ".nvm{display:block;font-size:12.5px;color:#8b94a7;"
     "margin-top:3px;line-height:1.65}"
+    ".nvmain{display:block;text-decoration:none;color:inherit}"
+    ".nvbar{display:block;height:4px;background:#242c3f;border-radius:2px;margin-top:7px;overflow:hidden}"
+    ".nvbar i{display:block;height:100%;background:#2f6fd0}"
+    ".nvtabs{display:flex;gap:8px;margin:10px 0 12px;flex-wrap:wrap}"
+    ".nvtabs a{background:#232a3a;border-radius:8px;padding:7px 12px;text-decoration:none;font-size:13.5px;color:#c8d0de}"
+    ".nvtabs a.cur{background:#2f6fd0;color:#fff}"
+    ".nvstar{background:#232a3a;border:1px solid #2c3750;border-radius:8px;color:#e8c15a;padding:7px 11px;font-size:14px;cursor:pointer}"
     ".pager{display:flex;gap:8px;align-items:center;"
     "flex-wrap:wrap;margin-top:14px}"
     ".pager a{background:#232a3a;border-radius:8px;"
     "padding:7px 12px;text-decoration:none;font-size:13.5px}"
     ".pgcur{background:#2f6fd0;color:#fff;border-radius:8px;"
     "padding:7px 12px;font-size:13.5px}"
+    ".nvflt{background:#171c27;border:1px solid #242c3f;"
+    "border-radius:11px;padding:12px;margin-bottom:12px;display:flex;"
+    "gap:10px;flex-wrap:wrap;align-items:center}"
+    ".nvf-cb{font-size:13px;color:#c8d0de;white-space:nowrap}"
+    ".nvflt select{max-width:150px}"
+    ".nvdup{font-size:12.5px;color:#7ea6e0}"
+    ".nvbatchbar{display:flex;gap:8px;margin-bottom:12px;"
+    "align-items:center;flex-wrap:wrap}"
+    ".nvrate-b{color:#e8c15a}"
     "</style>")
 
 
@@ -5619,104 +10472,946 @@ def _split_summary(stats):
     return " · ".join(segs)
 
 
+NOVEL_DELETED_FILE = os.path.join(DATA_DIR, "zipmeta",
+                                  "novel_deleted.json")
+_novel_deleted_cache = {"mtime": None, "set": set()}
+
+
+def _novel_deleted():
+    """Tombstone set of novel zids removed at the software
+    layer (source-damaged books). The zips themselves are
+    never modified; deleting a book only adds its zid here,
+    and removing the entry restores it."""
+    try:
+        mt = os.path.getmtime(NOVEL_DELETED_FILE)
+    except OSError:
+        return set()
+    if _novel_deleted_cache["mtime"] != mt:
+        try:
+            data = json.load(open(NOVEL_DELETED_FILE,
+                                  encoding="utf-8"))
+            _novel_deleted_cache["set"] = set(
+                (data.get("deleted") or {}).keys())
+        except Exception:
+            _novel_deleted_cache["set"] = set()
+        _novel_deleted_cache["mtime"] = mt
+    return _novel_deleted_cache["set"]
+
+
+# ------------------------------------------------------------ Novel taxonomy
+# Controlled-vocabulary normalization over novel_tags.json.
+# Computed once per (tags, taxonomy, catalog) mtime and cached in
+# memory; per-request work is a dict lookup. Tag-derived
+# dimensions (genre, era, pov, meat, completion) are empty for
+# untagged books: no tags are generated for them. The length band
+# is factual metadata from the known char count, so it is set for
+# every book, tagged or not.
+# Personal dimensions (rating, read status) live separately in
+# novel_user.json and never touch the content tags.
+
+NOVEL_TAXONOMY_FILE = os.path.join(DATA_DIR, "zipmeta",
+                                   "novel_taxonomy.json")
+NOVEL_USER_FILE = os.path.join(DATA_DIR, "zipmeta", "novel_user.json")
+_NOVEL_TAXONOMY_CACHE = {"mtime": None, "data": None}
+_NOVEL_NORM_CACHE = {"key": None, "map": {}}
+_NOVEL_USER_CACHE = {"mtime": None, "data": None}
+NOVEL_ZID_RE = re.compile(r"[0-9a-f]+:\d+")
+NOVEL_USER_STATUSES = ("unread", "reading", "finished")
+NOVEL_USER_STATUS_LABEL = {"unread": "未读", "reading": "在读",
+                           "finished": "已读"}
+NOVEL_SHORT_MAX = 50000
+NOVEL_OPENING_CHARS = 1000
+NOVEL_OPENING_LIST_CHARS = 200
+
+
+def _novel_taxonomy():
+    try:
+        mt = os.path.getmtime(NOVEL_TAXONOMY_FILE)
+    except OSError:
+        return {}
+    c = _NOVEL_TAXONOMY_CACHE
+    if c["mtime"] != mt:
+        try:
+            with open(NOVEL_TAXONOMY_FILE, encoding="utf-8") as f:
+                c["data"] = json.load(f)
+        except Exception:
+            c["data"] = {}
+        c["mtime"] = mt
+    return c["data"] or {}
+
+
+def _novel_length_band(chars):
+    tx = _novel_taxonomy()
+    for b in tx.get("length_bands") or []:
+        lo = b.get("min") or 0
+        hi = b.get("max")
+        if chars >= lo and (hi is None or chars < hi):
+            return b.get("key") or "", b.get("label") or ""
+    if chars < 50000:
+        return "short", "短篇"
+    if chars < 200000:
+        return "medium", "中篇"
+    if chars < 1000000:
+        return "long", "长篇"
+    return "xlong", "超长篇"
+
+
+def _novel_tokens(text):
+    s = re.sub(r"\s+", "", text or "")
+    toks = set()
+    for m in re.finditer(r"[A-Za-z0-9]+", s):
+        w = m.group(0).lower()
+        if len(w) > 1:
+            toks.add(w)
+    cj = re.sub(r"[^\u4e00-\u9fff]", "", s)
+    for i in range(len(cj) - 1):
+        toks.add(cj[i:i + 2])
+    return toks
+
+
+def _novel_norm_all():
+    tx = _novel_taxonomy()
+    tags_map = _json_map("novel_tags.json")
+    mtimes = []
+    for name in ("novel_tags.json", "novel_catalog.json"):
+        try:
+            mtimes.append(os.path.getmtime(os.path.join(
+                DATA_DIR, "zipmeta", name)))
+        except OSError:
+            mtimes.append(0)
+    try:
+        mtimes.append(os.path.getmtime(NOVEL_TAXONOMY_FILE))
+    except OSError:
+        mtimes.append(0)
+    key = tuple(mtimes)
+    if _NOVEL_NORM_CACHE["key"] == key:
+        return _NOVEL_NORM_CACHE["map"]
+    gsyn = tx.get("genre_synonyms") or {}
+    esyn = tx.get("era_synonyms") or {}
+    gimpl = tx.get("genre_implied_era") or {}
+    cmap = tx.get("completion_map") or {}
+    mmap = tx.get("meat_map") or {}
+    pmark = tx.get("pov_markers") or {}
+    first_marks = pmark.get("first") or ["第一人称"]
+    group_marks = pmark.get("group") or ["群像"]
+    cat = {c["zid"]: c for c in _novel_catalog()}
+    out = {}
+    for zid, c in cat.items():
+        rec = tags_map.get(zid) or {}
+        tags = rec.get("tags") or []
+        style = rec.get("style_tags") or []
+        genres = []
+        for t in tags:
+            g = gsyn.get(t)
+            if not g:
+                continue
+            for one in (g if isinstance(g, list) else [g]):
+                if one not in genres:
+                    genres.append(one)
+            if len(genres) >= 2:
+                break
+        genres = genres[:2]
+        if tags and not genres:
+            genres = ["其他"]
+        era = ""
+        for t in tags:
+            if t in esyn:
+                era = esyn[t]
+                break
+        if not era and genres:
+            era = gimpl.get(genres[0], "")
+        if any(m in tags or m in style for m in first_marks):
+            pov = "第一人称"
+        elif any(m in tags or m in style for m in group_marks):
+            pov = "群像"
+        elif tags:
+            pov = "第三人称"
+        else:
+            pov = ""
+        chars = ((rec.get("metrics") or {}).get("chars")
+                 or c.get("chars") or 0)
+        band, band_label = _novel_length_band(chars)
+        out[zid] = {
+            "genres": genres, "era": era, "pov": pov,
+            "meat": mmap.get(rec.get("meat_plot_ratio") or "", ""),
+            "completion": cmap.get(rec.get("completion") or "", ""),
+            "band": band, "band_label": band_label,
+            "chars": chars, "nch": c.get("nch") or 0,
+            "tags": set(tags), "style": set(style),
+            "tokens": _novel_tokens(rec.get("summary") or ""),
+            "title": c.get("title") or "",
+            "author": c.get("author") or "",
+        }
+    _NOVEL_NORM_CACHE["key"] = key
+    _NOVEL_NORM_CACHE["map"] = out
+    return out
+
+
+def _novel_user():
+    try:
+        mt = os.path.getmtime(NOVEL_USER_FILE)
+    except OSError:
+        return {}
+    c = _NOVEL_USER_CACHE
+    if c["mtime"] != mt:
+        try:
+            with open(NOVEL_USER_FILE, encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict) and isinstance(
+                    data.get("items"), dict):
+                data = data["items"]
+            c["data"] = data if isinstance(data, dict) else {}
+        except Exception:
+            c["data"] = {}
+        c["mtime"] = mt
+    return c["data"] or {}
+
+
+def _novel_user_save(data):
+    tmp = NOVEL_USER_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
+    os.replace(tmp, NOVEL_USER_FILE)
+    try:
+        os.chmod(NOVEL_USER_FILE, 0o644)
+    except OSError:
+        pass
+    _NOVEL_USER_CACHE["mtime"] = None
+    _NOVEL_USER_CACHE["data"] = dict(data)
+
+
+def _novel_user_set(zid, rating=None, status=None):
+    if not NOVEL_ZID_RE.fullmatch(zid or ""):
+        raise ValueError("zid 非法。")
+    data = dict(_novel_user())
+    cur = dict(data.get(zid) or {})
+    if rating is not None:
+        r = int(rating)
+        if r < 1 or r > 5:
+            raise ValueError("评分须为 1-5。")
+        cur["rating"] = r
+    if status is not None:
+        if status not in NOVEL_USER_STATUSES:
+            raise ValueError("状态非法。")
+        cur["status"] = status
+    if not cur:
+        raise ValueError("无更新。")
+    cur["updated_at"] = time.time()
+    data[zid] = cur
+    _novel_user_save(data)
+    return cur
+
+
+def _novel_deleted_map():
+    try:
+        with open(NOVEL_DELETED_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        d = data.get("deleted") or {}
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _novel_deleted_write(deleted):
+    tmp = NOVEL_DELETED_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"deleted": deleted}, f, ensure_ascii=False)
+    os.replace(tmp, NOVEL_DELETED_FILE)
+    try:
+        os.chmod(NOVEL_DELETED_FILE, 0o644)
+    except OSError:
+        pass
+    _novel_deleted_cache["mtime"] = None
+
+
+def _novel_mark_deleted(zids, reason=""):
+    if isinstance(zids, str):
+        zids = [zids]
+    deleted = _novel_deleted_map()
+    now = time.strftime("%Y-%m-%dT%H:%M:%S+08:00", time.localtime())
+    n = 0
+    for zid in zids:
+        zid = str(zid or "").strip()
+        if not NOVEL_ZID_RE.fullmatch(zid):
+            continue
+        if zid not in deleted:
+            deleted[zid] = {"reason": (reason or "分类清理标记删除")[:200],
+                            "ts": now}
+            n += 1
+    if n:
+        _novel_deleted_write(deleted)
+    return n
+
+
+def _novel_restore(zids):
+    if isinstance(zids, str):
+        zids = [zids]
+    deleted = _novel_deleted_map()
+    n = 0
+    for zid in zids:
+        zid = str(zid or "").strip()
+        if zid in deleted:
+            del deleted[zid]
+            n += 1
+    if n:
+        _novel_deleted_write(deleted)
+    return n
+
+
+def _novel_deleted_items():
+    items = []
+    titles = _novel_titles()
+    tags_map = _json_map("novel_tags.json")
+    for zid, info in sorted(_novel_deleted_map().items()):
+        std = titles.get(zid) or {}
+        tg = tags_map.get(zid) or {}
+        items.append({
+            "zid": zid,
+            "title": std.get("title") or zid,
+            "author": std.get("author") or "",
+            "chars": (tg.get("metrics") or {}).get("chars") or 0,
+            "reason": (info or {}).get("reason") or "",
+            "ts": (info or {}).get("ts") or ""})
+    return items
+
+
+_TITLE_PUNCT_RE = re.compile(
+    r"[\s\u3000\u00a0\u2000-\u200b"
+    r"!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~"
+    r"\u3001\u3002\u3008-\u3011\u3014\u3015\u301d\u301e"
+    r"\uff01\uff08\uff09\uff0c\uff0e\uff1a\uff1b\uff1f"
+    r"\u201c\u201d\u2018\u2019\u00b7\u2026\u2014]")
+
+
+def _novel_title_norm(title):
+    return _TITLE_PUNCT_RE.sub("", title or "").lower()
+
+
+def _novel_author_norm(author):
+    return re.sub(r"\s+", "", author or "").lower()
+
+
+def _novel_dup_key(item):
+    tkey = _novel_title_norm(item.get("title") or "")
+    akey = _novel_author_norm(item.get("author") or "")
+    base = (tkey + "|" + akey) if akey else tkey
+    return hashlib.md5(base.encode("utf-8")).hexdigest()[:12]
+
+
+def _novel_dup_group(members):
+    best = 0
+    for i in range(1, len(members)):
+        if (members[i].get("chars") or 0) > \
+                (members[best].get("chars") or 0):
+            best = i
+    rep = dict(members[best])
+    rep["_dup_n"] = len(members)
+    rep["_dup_members"] = members
+    rep["_dup_key"] = _novel_dup_key(rep)
+    return rep
+
+
+def _novel_dup_groups(items):
+    buckets = {}
+    order = []
+    for it in items:
+        tkey = _novel_title_norm(it.get("title") or "")
+        akey = _novel_author_norm(it.get("author") or "")
+        if not tkey:
+            key = ("__notitle__", it.get("zid") or "")
+        elif akey:
+            key = ("a", tkey, akey)
+        else:
+            key = ("t", tkey)
+        if key not in buckets:
+            buckets[key] = []
+            order.append(key)
+        buckets[key].append(it)
+    groups = []
+    for key in order:
+        members = buckets[key]
+        if key[0] == "t" and len(members) > 1:
+            members = sorted(members,
+                             key=lambda m: m.get("chars") or 0)
+            subs = []
+            cur = [members[0]]
+            anchor = members[0].get("chars") or 0
+            for m in members[1:]:
+                ch = m.get("chars") or 0
+                if anchor and anchor * 0.8 <= ch <= anchor * 1.25:
+                    cur.append(m)
+                else:
+                    subs.append(cur)
+                    cur = [m]
+                    anchor = ch
+            subs.append(cur)
+            for sub in subs:
+                groups.append(_novel_dup_group(sub))
+        else:
+            groups.append(_novel_dup_group(members))
+    return groups
+
+
+def _novel_similar(zid, limit=6):
+    norm_all = _novel_norm_all()
+    me = norm_all.get(zid)
+    if not me:
+        return []
+    deleted = _novel_deleted()
+    my_genres = set(me["genres"])
+    my_tags = me["tags"]
+    my_toks = me["tokens"]
+    scored = []
+    for other_zid, nm in norm_all.items():
+        if other_zid == zid or other_zid in deleted:
+            continue
+        score = 0.0
+        same_author = bool(me["author"]
+                           and nm["author"] == me["author"])
+        if same_author:
+            score += 100.0
+        g_union = my_genres | set(nm["genres"])
+        g_inter = my_genres & set(nm["genres"])
+        if g_union:
+            score += 40.0 * len(g_inter) / len(g_union)
+        t_union = my_tags | nm["tags"]
+        t_inter = my_tags & nm["tags"]
+        if t_union:
+            score += 20.0 * len(t_inter) / len(t_union)
+        k_union = my_toks | nm["tokens"]
+        k_inter = my_toks & nm["tokens"]
+        if k_union:
+            score += 10.0 * len(k_inter) / len(k_union)
+        if me["era"] and nm["era"] == me["era"]:
+            score += 2.0
+        if me["band"] and nm["band"] == me["band"]:
+            score += 1.0
+        if score > 0:
+            scored.append((score, same_author, other_zid, nm))
+    scored.sort(key=lambda x: (-x[0], x[3]["title"]))
+    return [{"zid": z, "title": nm["title"],
+             "author": nm["author"], "chars": nm["chars"],
+             "nch": nm["nch"], "score": round(s, 1),
+             "same_author": sa}
+            for s, sa, z, nm in scored[:limit]]
+
+
+NOVEL_TITLES_FILE = os.path.join(DATA_DIR, "zipmeta",
+                                 "novel_titles.json")
+_novel_titles_cache = {"mtime": None, "map": {}}
+
+
+def _novel_titles():
+    """Standardized display titles {zid: {title, author}}.
+    Metadata only: the zip members keep their original
+    names and text untouched."""
+    try:
+        mt = os.path.getmtime(NOVEL_TITLES_FILE)
+    except OSError:
+        return {}
+    if _novel_titles_cache["mtime"] != mt:
+        try:
+            _novel_titles_cache["map"] = json.load(
+                open(NOVEL_TITLES_FILE, encoding="utf-8"))
+        except Exception:
+            _novel_titles_cache["map"] = {}
+        _novel_titles_cache["mtime"] = mt
+    return _novel_titles_cache["map"]
+
+
+def _novel_catalog(refresh=False):
+    """Flat catalog of the local novel zips: one entry per
+    book with title, category, char count and chapter count
+    from novel_meta. The catalog is a pure inventory: every
+    book is listed, tombstoned ones flagged "deleted".
+    Deletion is a display-time filter only -- writing
+    novel_deleted.json never invalidates this cache and
+    never triggers a rebuild.
+
+    Rebuild happens only when the cache file is missing or
+    unreadable, or on an explicit refresh
+    (novels?refresh=1, POST /api/novelzip/refresh-catalog).
+    A rebuild that yields zero books -- or under half of the
+    previous count, which means the OBS / OneDrive listing
+    failed rather than books really disappearing -- never
+    overwrites the good cache.
+    """
+    cpath = os.path.join(DATA_DIR, "zipmeta", "novel_catalog.json")
+    old_items = []
+    try:
+        with open(cpath, encoding="utf-8") as f:
+            old_items = json.load(f).get("items") or []
+    except Exception:
+        old_items = []
+    if (old_items and not refresh
+            and "deleted" in (old_items[0] or {})):
+        return old_items
+    meta = {}
+    with _db() as conn:
+        for r in conn.execute(
+                "SELECT hash, char_count, chapters FROM "
+                "novel_meta WHERE hash LIKE 'odzip-%'"):
+            try:
+                nch = len(json.loads(r["chapters"] or "[]"))
+            except Exception:
+                nch = 0
+            meta[r["hash"]] = (r["char_count"] or 0, nch)
+    items = []
+    deleted = _novel_deleted()
+    _obs = _novel_obs_map()
+    if _obs:
+        _ziplist = [{"path": p} for p in sorted(_obs)]
+    else:
+        _ziplist = _odzip_index(ODZIP_DIRS["novels"])["zips"]
+    for z in _ziplist:
+        for m in _odzip_members(z["path"], "novels"):
+            zid = m["zid"]
+            chars, nch = meta.get("odzip-" + zid.replace(":", "_"), (0, 0))
+            title = m["title"]
+            if title.lower().endswith(".txt"):
+                title = title[:-4]
+            std = _novel_titles().get(zid) or {}
+            items.append({"zid": zid,
+                          "title": std.get("title") or title,
+                          "author": std.get("author") or "",
+                          "cat": m.get("cat") or "",
+                          "chars": chars, "nch": nch,
+                          "deleted": zid in deleted})
+    if not items:
+        return old_items
+    if old_items and len(items) * 2 < len(old_items):
+        return old_items
+    try:
+        with open(cpath, "w", encoding="utf-8") as f:
+            json.dump({"items": items}, f, ensure_ascii=False)
+    except Exception:
+        pass
+    return items
+
+
+
+def _novel_build_items(refresh=False):
+    """Enriched inventory rows for the novels list: one row
+    per catalog entry, tombstoned ones included and flagged
+    "deleted". Shared by page_novels and the filter-wide
+    mark-deleted API."""
+    items = []
+    with _db() as conn:
+        states = {}
+        try:
+            for r in conn.execute(
+                    "SELECT zid, chapter, percent, star, "
+                    "updated_at FROM novel_zip_read"):
+                states[r["zid"]] = r
+        except Exception:
+            pass
+    _tags_all = _json_map("novel_tags.json")
+    norm_all = _novel_norm_all()
+    user_all = _novel_user()
+    for c in _novel_catalog(refresh=refresh):
+        st = states.get(c["zid"])
+        nm = norm_all.get(c["zid"]) or {}
+        us = user_all.get(c["zid"]) or {}
+        pct = (st["percent"] or 0) if st else 0
+        ustatus = us.get("status") or ""
+        if not ustatus:
+            if pct >= 99.5:
+                ustatus = "finished"
+            elif st is not None and ((st["chapter"] or 0) or pct):
+                ustatus = "reading"
+            else:
+                ustatus = "unread"
+        items.append({
+            "src": "od", "zid": c["zid"],
+            "title": c["title"], "author": c.get("author") or "",
+            "cat": c["cat"],
+            "chars": c["chars"], "nch": c["nch"],
+            "rchap": st["chapter"] if st else None,
+            "pct": pct,
+            "upd": (st["updated_at"] or 0) if st else 0,
+            "meta_ts": (_tags_all.get(c["zid"]) or {}).get(
+                "updated_at") or 0,
+            "star": bool(st["star"]) if st else False,
+            "mark": None,
+            "genres": nm.get("genres") or [],
+            "era": nm.get("era") or "",
+            "pov": nm.get("pov") or "",
+            "meat": nm.get("meat") or "",
+            "completion": nm.get("completion") or "",
+            "band": nm.get("band") or "",
+            "band_label": nm.get("band_label") or "",
+            "rating": us.get("rating") or 0,
+            "ustatus": ustatus,
+            "deleted": bool(c.get("deleted"))})
+    _del = _novel_deleted()
+    for _i in items:
+        _i["deleted"] = _i["zid"] in _del
+    return items
+
+
+def _novel_apply_filters(items, params):
+    """Apply the novels list search / tab / dimension
+    filters to enriched rows. Shared by page_novels and
+    the filter-wide mark-deleted API so the two can never
+    disagree about which books a filter selects."""
+    q = (params.get("q") or "").strip()
+    flt = params.get("f") or "all"
+    if flt not in ("all", "reading", "star", "unread", "finished",
+                   "deleted"):
+        flt = "all"
+    genres_q = [g for g in (params.get("genre") or "").split(",") if g]
+    era_q = (params.get("era") or "").strip()
+    pov_q = (params.get("pov") or "").strip()
+    meat_q = (params.get("meat") or "").strip()
+    comp_q = (params.get("comp") or "").strip()
+    band_q = (params.get("band") or "").strip()
+    author_q = (params.get("author") or "").strip()
+    sort_q = params.get("sort") or ""
+    if sort_q not in ("chars_desc", "chars_asc"):
+        sort_q = ""
+    if flt == "deleted":
+        items = [i for i in items if i.get("deleted")]
+    else:
+        items = [i for i in items if not i.get("deleted")]
+    if q:
+        items = [i for i in items
+                 if q in i["title"] or q in i["cat"]
+                 or q in i.get("author", "")]
+    if flt == "reading":
+        items = [i for i in items if i["ustatus"] == "reading"]
+    elif flt == "star":
+        items = [i for i in items if i["star"]]
+    elif flt == "unread":
+        items = [i for i in items if i["ustatus"] == "unread"]
+    elif flt == "finished":
+        items = [i for i in items if i["ustatus"] == "finished"]
+    if genres_q:
+        gs = set(genres_q)
+        items = [i for i in items if gs & set(i["genres"])]
+    if era_q:
+        items = [i for i in items if i["era"] == era_q]
+    if pov_q:
+        items = [i for i in items if i["pov"] == pov_q]
+    if meat_q:
+        items = [i for i in items if i["meat"] == meat_q]
+    if comp_q:
+        items = [i for i in items if i["completion"] == comp_q]
+    if band_q:
+        items = [i for i in items if i["band"] == band_q]
+    if author_q:
+        items = [i for i in items if i["author"] == author_q]
+    if sort_q == "chars_desc":
+        items.sort(key=lambda i: (-(i["chars"] or 0), i["title"]))
+    elif sort_q == "chars_asc":
+        items.sort(key=lambda i: ((i["chars"] or 0), i["title"]))
+    else:
+        items.sort(key=lambda i: (-i["meta_ts"],
+                                  0 if i["upd"] else 1,
+                                  -i["upd"], i["title"]))
+    return items
+
+
 def page_novels(params, base_href=""):
     q = (params.get("q") or "").strip()
+    flt = params.get("f") or "all"
+    if flt not in ("all", "reading", "star", "unread", "finished", "deleted"):
+        flt = "all"
+    show_deleted = (params.get("show_deleted") or "") == "1"
+    refresh = (params.get("refresh") or "") == "1"
+    genres_q = [g for g in (params.get("genre") or "").split(",") if g]
+    era_q = (params.get("era") or "").strip()
+    pov_q = (params.get("pov") or "").strip()
+    meat_q = (params.get("meat") or "").strip()
+    comp_q = (params.get("comp") or "").strip()
+    band_q = (params.get("band") or "").strip()
+    author_q = (params.get("author") or "").strip()
+    sort_q = params.get("sort") or ""
+    if sort_q not in ("chars_desc", "chars_asc"):
+        sort_q = ""
+    expand = set(x for x in (params.get("expand") or "").split(",") if x)
     try:
         page = int(params.get("p") or 1)
     except Exception:
         page = 1
-    where = ["f.kind = 'novel'"]
-    args = []
-    if q:
-        where.append("(e.title LIKE ? OR e.tags LIKE ?)")
-        like = "%" + q + "%"
-        args += [like, like]
-    wsql = " AND ".join(where)
-    with _db() as conn:
-        total = conn.execute(
-            "SELECT COUNT(*) c FROM entries e "
-            "JOIN files f ON f.hash = e.hash WHERE " + wsql,
-            args).fetchone()["c"]
-        pages = max(1, (total + _NOVELS_PER_PAGE - 1)
-                    // _NOVELS_PER_PAGE)
-        page = min(max(1, page), pages)
-        rows = conn.execute(
-            "SELECT e.id AS e_id, e.title AS e_title, "
-            "e.created_at AS created, "
-            "m.char_count AS chars, m.chapters AS chaps, "
-            "m.split_stats AS stats, "
-            "r.chapter AS rchap, r.percent AS pct FROM entries e "
-            "JOIN files f ON f.hash = e.hash "
-            "LEFT JOIN novel_meta m ON m.hash = e.hash "
-            "LEFT JOIN novel_read r ON r.entry_id = e.id WHERE "
-            + wsql + " ORDER BY e.id DESC LIMIT ? OFFSET ?",
-            args + [_NOVELS_PER_PAGE,
-                    (page - 1) * _NOVELS_PER_PAGE]).fetchall()
-    marks = _note_mark_map([r["e_id"] for r in rows])
-    items = []
-    for r in rows:
-        try:
-            chlist = json.loads(r["chaps"] or "[]")
-        except Exception:
-            chlist = []
-        nch = len(chlist)
-        try:
-            stats = json.loads(r["stats"] or "")
-        except Exception:
-            stats = None
-        if not isinstance(stats, dict):
-            ai_n = sum(1 for c in chlist
-                       if isinstance(c, dict) and c.get("ai"))
-            stats = {"ai": ai_n} if ai_n else None
-        bits = [_fmt_wchars(r["chars"] or 0), "%d 章" % nch]
-        summ = _split_summary(stats)
-        if summ:
-            if (stats.get("ai") or 0) and stats.get("model"):
-                summ += " · 模型 " + str(stats["model"])
-            bits.append(summ)
-        rchap = r["rchap"]
-        pct = r["pct"] or 0
-        if rchap is not None and ((rchap or 0) > 0 or pct > 0):
-            seg = "读到第 %d 章" % ((rchap or 0) + 1)
-            if pct:
-                seg += " · 已读 %.0f%%" % pct
-            bits.append(seg)
-        if r["created"]:
-            bits.append("入库 " + time.strftime(
-                "%Y-%m-%d", time.localtime(r["created"])))
-        stt = marks.get(r["e_id"])
-        acts = ['<div class="nvacts">']
-        acts.append(
-            '<button type="button" class="nv-mark%s" '
-            'data-eid="%d" data-act="candidate">%s</button>'
-            % (" cur" if stt == "candidate" else "",
-               r["e_id"],
-               "已收藏" if stt == "candidate" else "收藏"))
-        acts.append(
-            '<button type="button" class="nv-mark ghost%s" '
-            'data-eid="%d" data-act="dropped">%s</button>'
-            % (" cur" if stt == "dropped" else "",
-               r["e_id"],
-               "已拉黑" if stt == "dropped" else "黑名单"))
-        acts.append(
-            '<span class="nvst"%s>笔记 · %s</span>'
-            % ("" if stt else ' style="display:none"',
-               _esc(_NOTE_STATUS_LABEL.get(stt, ""))))
-        acts.append('</div>')
-        items.append(
-            '<div class="nvrow">'
-            '<a class="nvmain" href="read/%d">'
-            '<span class="nvt">%s</span>'
-            '<span class="nvm">%s</span></a>%s</div>'
-            % (r["e_id"], _esc(r["e_title"]),
-               _esc(" · ".join(bits)), "".join(acts)))
+    per = 30
+    if show_deleted:
+        ditems = _novel_deleted_items()
+        rows_html = []
+        for d in ditems:
+            meta = " · ".join(x for x in (
+                d.get("author") or "",
+                _fmt_wchars(d.get("chars") or 0),
+                d.get("reason") or "", d.get("ts") or "") if x)
+            rows_html.append(
+                '<div class="nvrow"><span class="nvt">%s</span>'
+                '<span class="nvm">%s</span>'
+                '<div class="nvacts">'
+                '<button type="button" class="nvrestore" '
+                'data-zid="%s">恢复</button></div></div>'
+                % (_esc(d["title"]), _esc(meta), d["zid"]))
+        body = ('<div class="topbar"><h1>已删除的小说</h1>'
+                '<a class="btn ghost" href="novels">← 小说库</a></div>'
+                '<div class="muted">软删除：只加墓碑，不删文件；'
+                '恢复后重新出现。</div>'
+                '<div class="nvlist">%s</div>%s'
+                % ("".join(rows_html) or
+                   '<div class="muted">暂无已删除。</div>',
+                   _NOVEL_RESTORE_JS))
+        return _page("已删除的小说", body,
+                     extra_head=_NOVELS_CSS, base_href=base_href)
+    items = _novel_build_items(refresh=refresh)
+    _tags_all = _json_map("novel_tags.json")
+    _live = [i for i in items if not i.get("deleted")]
+    n_deleted = sum(1 for i in items if i.get("deleted"))
+    author_counts = {}
+    for i in _live:
+        if i["author"]:
+            author_counts[i["author"]] = \
+                author_counts.get(i["author"], 0) + 1
+    authors_sorted = sorted(author_counts.items(),
+                            key=lambda kv: (-kv[1], kv[0]))
+    n_reading = sum(1 for i in _live if i["ustatus"] == "reading")
+    n_star = sum(1 for i in _live if i["star"])
+    n_unread = sum(1 for i in _live if i["ustatus"] == "unread")
+    n_finished = sum(1 for i in _live if i["ustatus"] == "finished")
+    items = _novel_apply_filters(items, params)
+    total_books = len(items)
+    groups = _novel_dup_groups(items)
+    total_groups = len(groups)
+    rows = []
+    for g in groups:
+        if len(g["_dup_members"]) == 1 or g["_dup_key"] in expand:
+            for m in g["_dup_members"]:
+                m["_dup_expanded"] = len(g["_dup_members"]) > 1
+            rows.extend(g["_dup_members"])
+        else:
+            rows.append(g)
+    total = len(rows)
+    pages = max(1, (total + per - 1) // per)
+    page = min(max(1, page), pages)
+    chunk = rows[(page - 1) * per:page * per]
 
-    def _plink(n, label):
-        u = "novels?p=%d" % n
+    def _furl(pagenum, over=None):
+        qq = {"p": str(pagenum)}
+        if flt != "all":
+            qq["f"] = flt
         if q:
-            u += "&q=" + urllib.parse.quote(q)
-        return '<a href="%s">%s</a>' % (u, label)
+            qq["q"] = q
+        if genres_q:
+            qq["genre"] = ",".join(genres_q)
+        if era_q:
+            qq["era"] = era_q
+        if pov_q:
+            qq["pov"] = pov_q
+        if meat_q:
+            qq["meat"] = meat_q
+        if comp_q:
+            qq["comp"] = comp_q
+        if band_q:
+            qq["band"] = band_q
+        if author_q:
+            qq["author"] = author_q
+        if sort_q:
+            qq["sort"] = sort_q
+        if expand:
+            qq["expand"] = ",".join(sorted(expand))
+        if over:
+            for k, v in over.items():
+                if v:
+                    qq[k] = v
+                else:
+                    qq.pop(k, None)
+        return base_href + "novels?" + urllib.parse.urlencode(qq)
 
+    def _plink(n, label, ff=None):
+        over = {}
+        if ff is not None:
+            over["f"] = ff
+        return '<a href="%s">%s</a>' % (_furl(n, over), label)
+
+    html_items = []
+    for i in chunk:
+        bits = []
+        if i.get("author"):
+            bits.append(i["author"])
+        if i["cat"]:
+            bits.append(i["cat"])
+        bits.append(_fmt_wchars(i["chars"]))
+        bits.append("%d 章" % i["nch"])
+        if i.get("genres"):
+            bits.append("/".join(i["genres"]))
+        if i.get("era"):
+            bits.append(i["era"])
+        if i.get("band_label"):
+            bits.append(i["band_label"])
+        if i.get("completion"):
+            bits.append(i["completion"])
+        if i["rchap"] is not None and (i["rchap"] > 0
+                                       or i["pct"] > 0):
+            seg = "读到第 %d 章" % (i["rchap"] + 1)
+            if i["pct"]:
+                seg += " · 已读 %.0f%%" % i["pct"]
+            bits.append(seg)
+        if i.get("rating"):
+            bits.append("评分 %d/5" % i["rating"])
+        if i.get("ustatus") == "finished":
+            bits.append("已读完")
+        if i.get("_dup_expanded"):
+            bits.append("同名版本")
+        bar = ""
+        if i["pct"]:
+            bar = ('<span class="nvbar"><i style="width:%.0f%%">'
+                   '</i></span>' % min(100, i["pct"]))
+        if i["src"] == "lib":
+            href = "read/%d" % i["eid"]
+            stt = i["mark"]
+            acts = ('<div class="nvacts">'
+                    '<button type="button" class="nv-mark%s" '
+                    'data-eid="%d" data-act="candidate">%s</button>'
+                    '<button type="button" class="nv-mark ghost%s" '
+                    'data-eid="%d" data-act="dropped">%s</button>'
+                    '<span class="nvst"%s>笔记 · %s</span></div>'
+                    % (" cur" if stt == "candidate" else "",
+                       i["eid"],
+                       "已收藏" if stt == "candidate" else "收藏",
+                       " cur" if stt == "dropped" else "",
+                       i["eid"],
+                       "已拉黑" if stt == "dropped" else "黑名单",
+                       "" if stt else ' style="display:none"',
+                       _esc(_NOTE_STATUS_LABEL.get(stt, ""))))
+        else:
+            href = base_href + "novels/detail/" + i["zid"]
+            acts = ('<div class="nvacts">'
+                    '<input type="checkbox" class="nvcheck" '
+                    'value="%s">'
+                    '<button type="button" class="nvstar" '
+                    'data-zid="%s" data-star="%d">%s</button></div>'
+                    % (i["zid"], i["zid"], 1 if i["star"] else 0,
+                       "★" if i["star"] else "☆"))
+        if flt == "deleted":
+            acts = ('<div class="nvacts">'
+                    '<button type="button" class="nvrestore" '
+                    'data-zid="%s">恢复</button></div>' % i["zid"])
+        extra = ""
+        tg = _tags_all.get(i["zid"]) or {}
+        summ = tg.get("summary") or ""
+        if summ:
+            extra = ('<span class="nvx">%s</span>'
+                     % _esc(summ[:72]))
+        extra += ('<span class="nvopen" '
+                  'data-zid="%s"></span>' % i["zid"])
+        dup = ""
+        if i.get("_dup_n", 1) > 1:
+            if i["_dup_key"] in expand:
+                dup = ('<a class="nvdup" href="%s">收起版本</a>'
+                       % _furl(page, {"expand": ",".join(
+                           sorted(expand - {i["_dup_key"]}))}))
+            else:
+                dup = ('<a class="nvdup" href="%s">×%d 版本</a>'
+                       % (_furl(page, {"expand": ",".join(
+                           sorted(expand | {i["_dup_key"]}))}),
+                          i["_dup_n"]))
+        html_items.append(
+            '<div class="nvrow"><a class="nvmain" href="%s">'
+            '<span class="nvt">%s</span>'
+            '<span class="nvm">%s</span>%s%s</a>%s%s</div>'
+            % (href, _esc(i["title"]),
+               _esc(" · ".join(bits)), extra, bar, acts, dup))
+    tabs = ('<style>.nvx{display:block;font-size:12.5px;color:#9fb4d8;margin-top:3px;line-height:1.55}.nvtest-h{font-size:15px;margin:14px 0 8px;color:#dfe5f0}.nvopen{display:block;font-size:12.5px;color:#b9c6da;margin-top:3px;line-height:1.55}</style><div class="nvtabs">'
+            '<a href="%s"%s>全部 %d</a>'
+            '<a href="%s"%s>继续阅读 %d</a>'
+            '<a href="%s"%s>收藏 %d</a>'
+            '<a href="%s"%s>未读 %d</a>'
+            '<a href="%s"%s>已读完 %d</a>'
+            '<a href="%s"%s>已删除 %d</a></div>'
+            % (_plink(1, "", "all").split('"')[1],
+               ' class="cur"' if flt == "all" else "", total_books,
+               _plink(1, "", "reading").split('"')[1],
+               ' class="cur"' if flt == "reading" else "",
+               n_reading,
+               _plink(1, "", "star").split('"')[1],
+               ' class="cur"' if flt == "star" else "", n_star,
+               _plink(1, "", "unread").split('"')[1],
+               ' class="cur"' if flt == "unread" else "", n_unread,
+               _plink(1, "", "finished").split('"')[1],
+               ' class="cur"' if flt == "finished" else "",
+               n_finished,
+               _plink(1, "", "deleted").split('"')[1],
+               ' class="cur"' if flt == "deleted" else "",
+               n_deleted))
+
+    def _opts(options, cur, all_label):
+        out = []
+        if all_label:
+            out.append('<option value="">%s</option>' % all_label)
+        for o in options:
+            if isinstance(o, (list, tuple)):
+                val, lab = o[0], o[1]
+            else:
+                val, lab = o, o
+            out.append('<option value="%s"%s>%s</option>'
+                       % (_esc(val), ' selected' if val == cur else "",
+                          _esc(lab)))
+        return "".join(out)
+
+    tx = _novel_taxonomy()
+    genre_boxes = "".join(
+        '<label class="nvf-cb"><input type="checkbox" '
+        'name="genre" value="%s"%s> %s</label>'
+        % (_esc(g), " checked" if g in genres_q else "", _esc(g))
+        for g in (tx.get("genres") or []))
+    author_opts = ['<option value="">全部作者</option>']
+    for a, n in authors_sorted:
+        author_opts.append(
+            '<option value="%s"%s>%s (%d)</option>'
+            % (_esc(a), ' selected' if a == author_q else "",
+               _esc(a), n))
+    filter_html = (
+        '<form class="nvflt" id="nvfilter" method="get">'
+        '<input type="hidden" id="genreJoined" name="genre" '
+        'value="" disabled>'
+        '<input type="hidden" name="q" value="%s">'
+        '<input type="hidden" name="f" value="%s">'
+        '<span class="nvf-cb">题材：</span>%s'
+        '<select name="era">%s</select>'
+        '<select name="pov">%s</select>'
+        '<select name="meat">%s</select>'
+        '<select name="comp">%s</select>'
+        '<select name="band">%s</select>'
+        '<select name="author">%s</select>'
+        '<select name="sort">%s</select>'
+        '<button type="submit">筛选</button>'
+        '<a class="btn ghost" href="novels">清除</a></form>'
+        % (_esc(q), flt, genre_boxes,
+           _opts(tx.get("eras") or [], era_q, "时代"),
+           _opts(tx.get("povs") or [], pov_q, "视角"),
+           _opts(tx.get("meats") or [], meat_q, "感情线"),
+           _opts(tx.get("completions") or [], comp_q, "完结状态"),
+           _opts([("short", "短篇 <5万"), ("medium", "中篇 5-20万"),
+                  ("long", "长篇 20-100万"),
+                  ("xlong", "超长篇 >100万")], band_q, "篇幅"),
+           "".join(author_opts),
+           _opts([("", "默认排序"), ("chars_desc", "字数从多到少"),
+                  ("chars_asc", "字数从少到多")], sort_q, "")))
+    if flt == "deleted":
+        batch_html = (
+            '<div class="nvbatchbar">'
+            '<span class="muted">已删除 %d 本 · 只加墓碑，'
+            '可恢复，不删文件。</span>'
+            '<a class="btn ghost" href="novels">← 回小说库</a>'
+            '</div>' % n_deleted) + _NOVEL_RESTORE_JS
+    else:
+        batch_html = (
+            '<div class="nvbatchbar">'
+            '<button type="button" id="nvall">全选本页</button>'
+            '<button type="button" id="nvdel" class="danger">'
+            '标记删除所选</button>'
+            '<button type="button" id="nvdelall" class="danger">'
+            '删除当前筛选全部</button>'
+            '<span class="muted">勾选行尾复选框批量标记删除'
+            '（软删除，可恢复，不删文件）</span>'
+            '<a class="btn ghost" href="novels?show_deleted=1">'
+            '已删除</a></div>')
     pager = ""
     if total:
         nav = []
@@ -5738,23 +11433,86 @@ def page_novels(params, base_href=""):
             nav.append(_plink(page + 1, "下一页 →"))
         pager = ('<div class="pager">%s</div>'
                  '<div class="muted" style="margin-top:6px">'
-                 '第 %d / %d 页 · 共 %d 本</div>'
-                 % (" ".join(nav), page, pages, total))
+                 '第 %d / %d 页 · 共 %d 组 %d 本</div>'
+                 % (" ".join(nav), page, pages, total_groups,
+                    total_books))
+    star_js = (
+        '<script>document.querySelectorAll(".nvstar")'
+        '.forEach(function(b){b.onclick=async function(){'
+        'var st=b.dataset.star==="1"?0:1;'
+        'b.dataset.star=String(st);'
+        'b.textContent=st?"★":"☆";'
+        'await fetch("api/novelzip/star",{method:"POST",'
+        'headers:{"Content-Type":"application/json"},'
+        'body:JSON.stringify({zid:b.dataset.zid,star:st})});'
+        '};});</script>')
+    extra_js = (
+        '<script>'
+        'var FF=document.getElementById("nvfilter");'
+        'if(FF){FF.addEventListener("submit",function(ev){'
+        'var gs=[];'
+        'FF.querySelectorAll(\'input[name="genre"]:checked\')'
+        '.forEach(function(c){gs.push(c.value);});'
+        'var h=document.getElementById("genreJoined");'
+        'if(gs.length){h.value=gs.join(",");h.disabled=false;}'
+        'else{h.disabled=true;}'
+        'FF.querySelectorAll(\'input[name="genre"][type="checkbox"]\')'
+        '.forEach(function(c){c.disabled=true;});'
+        '});}'
+        'var AL=document.getElementById("nvall");'
+        'if(AL){AL.onclick=function(){'
+        'var cs=document.querySelectorAll(".nvcheck");'
+        'var any=false;'
+        'cs.forEach(function(c){if(!c.checked)any=true;});'
+        'cs.forEach(function(c){c.checked=any;});};}'
+        'var DL=document.getElementById("nvdel");'
+        'if(DL){DL.onclick=async function(){'
+        'var z=[];var ts=[];'
+        'document.querySelectorAll(".nvcheck:checked")'
+        '.forEach(function(c){z.push(c.value);'
+        'var r=c.closest(".nvrow");'
+        'if(r){var t=r.querySelector(".nvt");'
+        'if(t)ts.push(t.textContent);}});'
+        'if(!z.length){alert("先勾选要删除的书。");return;}'
+        'var msg="标记删除 "+z.length+" 本？只加墓碑，'
+        '可恢复，不删文件。\\n"+ts.slice(0,10).join("\\n");'
+        'if(z.length>10)msg+="\\n……等 "+z.length+" 本";'
+        'if(!confirm(msg))return;'
+        'if(!confirm("再次确认：标记删除 "+z.length+" 本？'
+        '只加墓碑，可恢复，不删文件。"))return;'
+        'await fetch("api/novelzip/mark-deleted",{method:"POST",'
+        'headers:{"Content-Type":"application/json"},'
+        'body:JSON.stringify({zids:z})});'
+        'location.reload();};}'
+        'var OPs=document.querySelectorAll(".nvopen");'
+        'if(OPs.length){var zs=[];'
+        'OPs.forEach(function(s){zs.push(s.dataset.zid);});'
+        'fetch("api/novelzip/openings?zids="+encodeURIComponent(zs.join(",")))'
+        '.then(function(r){return r.json();})'
+        '.then(function(j){if(!j.ok)return;'
+        'OPs.forEach(function(s){var t=(j.openings||{})'
+        '[s.dataset.zid];'
+        'if(t){s.textContent="开头："+t.slice(0,200);}});})'
+        '.catch(function(){});}'
+        '</script>')
+    extra_js += _NOVEL_DELALL_JS
     body = (
-        '<div class="topbar"><h1>小说</h1>'
+        '<div class="topbar"><h1>小说库</h1>'
         '<form class="search" method="get">'
-        '<input type="search" name="q" value="%s" placeholder="搜索书名/标签">'
+        '<input type="search" name="q" value="%s" '
+        'placeholder="搜索书名/分类">'
         '</form>'
         '<a class="btn ghost" href="./">← 资源库</a>'
-        '<a class="btn ghost" href="upload">上传</a>'
-        '<a class="btn ghost" href="notes">备注页</a></div>'
-        '<div class="nvlist">%s</div>%s%s'
-        % (_esc(q), "".join(items) or
-           '<div class="muted">暂无小说。上传 .txt 即可入库。</div>',
-           pager, _NOVELS_MARK_JS))
-    return _page("小说", body, extra_head=_NOVELS_CSS + _MARK_CSS,
+        '<a class="btn ghost" href="notes">备注页</a>'
+        '<a class="btn ghost" href="novels?refresh=1">刷新目录</a></div>'
+        '%s%s<div class="nvlist">%s</div>%s%s%s%s'
+        % (_esc(q), tabs, filter_html + batch_html,
+           "".join(html_items) or
+           '<div class="muted">暂无小说。</div>',
+           pager, _NOVELS_MARK_JS, star_js, extra_js))
+    return _page("小说库", body,
+                 extra_head=_NOVELS_CSS + _MARK_CSS,
                  base_href=base_href)
-
 
 
 # ------------------------------------------------------------ Novel notes
@@ -7033,6 +12791,10 @@ UPLOAD_PAGE = r"""<div class="topbar"><a class="btn ghost" href="./">← 返回<
 </details>
 </div>
 <p style="color:#8b94a7;font-size:12.5px;line-height:1.7">分片上传（8MB/片）：最多 4 个文件并行、每个文件 3 片并行，失败分片自动重试 3 次。入队后先按文件名+大小整批预检：同名同大小的直接跳过（不读文件内容）；没中的逐个计算哈希，算完一个就预检一个、命中同样跳过，没中的立刻开始上传（不等整批算完），已存在的文件一个分片都不传。速度为近几秒的实时速度，不是全程平均。文件先到服务器暂存区，后台算哈希去重、抽缩略图，再自动归档到谷歌硬盘并删除本地副本；同哈希重复上传只新增一个条目，不重复占谷歌空间。排队中的文件可点 ✕ 取消，上传中的也可中止（已传分片作废）。暂存区预算 __BUDGET__，归档跟不上时请稍后再传。</p></div>
+<div class="panel"><h2>批量上传脚本</h2>
+<p style="color:#8b94a7;font-size:13px;line-height:1.7">视频多、文件大时，网页上传容易卡：用脚本在电脑上跑，输入文件夹路径就自动传完——断点续传、失败重试、已存在的文件秒传跳过。需要 Python 3，不用装任何依赖。</p>
+<p><a class="btn" href="api/upload-script" download>下载上传脚本</a></p>
+<p style="color:#8b94a7;font-size:13px;line-height:1.7">用法：<code>python3 vidlib_upload.py</code>（Windows 用 <code>py vidlib_upload.py</code>），按提示输入文件夹路径；第一次运行会问上传令牌，在「管理 → 视频」页的「批量上传令牌」里。</p></div>
 <script>
 const CH=8*1024*1024,PARF=4,PARC=3;
 const elActive=document.getElementById("list-active");
@@ -7768,6 +13530,32 @@ def _admin_sections():
         '("\u5931\u8d25\uff1a"+(j.message||""));'
         'if(j.ok)setTimeout(function(){location.reload();},700);};'
         '</script>')
+    sec_uptoken = (
+        '<div class="panel"><h2>批量上传令牌</h2>'
+        '<div class="kv">上传令牌：<code>'
+        + _esc(_upload_token()) +
+        '</code></div>'
+        '<p style="color:#8b94a7;font-size:13px;line-height:1.7">'
+        '给批量上传脚本用的令牌：第一次运行脚本时会问起，粘贴即可，'
+        '脚本会记住它。重置后旧令牌立即失效，脚本下次运行时需重新输入。'
+        '脚本下载见「上传」页。</p>'
+        '<p><button type="button" id="uptokenreset">'
+        '重置令牌</button> '
+        '<span class="msg" id="uptokenmsg"></span></p></div>')
+    sec_js_uptoken = (
+        '<script>'
+        'async function postJ(u,b){const r=await fetch(u,{method:"POST",'
+        'headers:{"Content-Type":"application/json"},body:JSON.stringify(b)});'
+        'return r.json();}'
+        'document.getElementById("uptokenreset").onclick=async function(){'
+        'if(!confirm("重置后旧令牌立即失效，脚本下次运行时需重新输入。'
+        '继续？"))return;'
+        'const j=await postJ("api/admin/upload-token",{});'
+        'const m=document.getElementById("uptokenmsg");'
+        'm.textContent=j.ok?"已重置，页面刷新中…":'
+        '("失败："+(j.message||""));'
+        'if(j.ok)setTimeout(function(){location.reload();},700);};'
+        '</script>')
     _ai_key, _ai_model, _ai_on = _ai_title_config()
     _ai_batch = _ai_batch_size()
     _ai_stats_rows = []
@@ -8078,6 +13866,7 @@ def _admin_sections():
     return {"videos": sec_videos, "js_videos": sec_js_videos,
             "filecats": sec_filecats, "js_filecats": sec_js_filecats,
             "ext": sec_ext, "js_ext": sec_js_ext,
+            "uptoken": sec_uptoken, "js_uptoken": sec_js_uptoken,
             "novels": sec_novels, "js_novels": sec_js_novels,
             "settings": sec_settings, "js_settings": sec_js_settings}
 
@@ -8154,7 +13943,8 @@ def page_admin_videos(base_href=""):
     s = _admin_sections()
     return _page("管理 · 视频",
                  _admin_topbar("videos") + s["videos"]
-                 + s["js_videos"],
+                 + s["uptoken"]
+                 + s["js_videos"] + s["js_uptoken"],
                  base_href=base_href)
 
 
@@ -8959,6 +14749,28 @@ class _RangeBody:
             pass
 
 
+class _UpstreamBody:
+    """Stream a urllib response back to WSGI in chunks."""
+
+    def __init__(self, resp):
+        self.resp = resp
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        block = self.resp.read(256 * 1024)
+        if not block:
+            raise StopIteration
+        return block
+
+    def close(self):
+        try:
+            self.resp.close()
+        except Exception:
+            pass
+
+
 def _serve_file_range(environ, start_response, path, content_type):
     size = os.path.getsize(path)
     range_hdr = environ.get("HTTP_RANGE") or ""
@@ -8987,6 +14799,42 @@ def _serve_file_range(environ, start_response, path, content_type):
     return _RangeBody(open(path, "rb"), start, length)
 
 
+
+def _viewnow_proxy(environ, start_response, rest):
+    qs = environ.get("QUERY_STRING", "")
+    url = "http://127.0.0.1:19662/" + rest + (("?" + qs) if qs else "")
+    method = environ.get("REQUEST_METHOD", "GET")
+    try:
+        length = int(environ.get("CONTENT_LENGTH") or 0)
+    except Exception:
+        length = 0
+    body = environ["wsgi.input"].read(length) if length > 0 else None
+    headers = {}
+    if environ.get("CONTENT_TYPE"):
+        headers["Content-Type"] = environ["CONTENT_TYPE"]
+    if environ.get("HTTP_RANGE"):
+        headers["Range"] = environ["HTTP_RANGE"]
+    req = urllib.request.Request(url, data=body, headers=headers, method=method)
+    try:
+        resp = urllib.request.urlopen(req, timeout=30)
+    except urllib.error.HTTPError as e:
+        resp = e
+    except Exception:
+        return _json(start_response, "502 Bad Gateway",
+                     {"ok": False, "error": "viewnow upstream unavailable"})
+    code = resp.getcode() or 200
+    import http.client as _hc
+    status = "%d %s" % (code, _hc.responses.get(code, "OK"))
+    out = []
+    for h in ("Content-Type", "Content-Length", "Content-Range",
+              "Accept-Ranges", "Cache-Control"):
+        v = resp.headers.get(h)
+        if v:
+            out.append((h, v))
+    start_response(status, out)
+    return _UpstreamBody(resp)
+
+
 def application(environ, start_response):
     setup_testing_defaults(environ)
     _ensure_worker()
@@ -9007,16 +14855,43 @@ def application(environ, start_response):
     if path == "/ext" or path.startswith("/ext/"):
         return ext_handle(environ, start_response, params)
 
+    # Script uploads: own token, reached via Caddy at
+    # /vidlib-api/up/* (prefix stripped before it gets here).
+    # Reuses the /api/uploads/* handlers below with token auth.
+    if path == "/up" or path.startswith("/up/"):
+        if not _upload_check(environ, params):
+            return _json(start_response, "404 Not Found", {"ok": False})
+        path = "/api/uploads/" + path[4:]
+        environ["PATH_INFO"] = path
+
     # Phone music clients (Subsonic): the protocol's own
     # credential, reached via Caddy at /vidlib-api/subsonic/*
     # (prefix stripped before it gets here).
     if path == "/rest" or path.startswith("/rest/"):
         return subsonic_handle(environ, start_response)
 
+    if path == "/odplay" and method == "GET":
+        rel = ALIST._rel((query.get("path") or [""])[0])
+        if not rel or ".." in rel.split("/"):
+            return _err(start_response, "400 Bad Request", "path 非法。")
+        try:
+            data = ALIST.api("POST", "/api/onedrive/url", {"name": rel}) or {}
+            url = data.get("url") or ""
+        except Exception as exc:
+            return _err(start_response, "502 Bad Gateway", "OneDrive 读取失败：%s" % str(exc)[:120])
+        if not url:
+            return _err(start_response, "502 Bad Gateway", "OneDrive 读取失败")
+        start_response("302 Found", [("Location", url), ("Cache-Control", "no-store")])
+        return [b""]
+
     if path == "/api/session":
         return _json(start_response, "200 OK",
                      {"ok": True, "authenticated": True,
                       "via": "platform", "username": "platform"})
+
+    if path.startswith("/images/viewnow/"):
+        return _viewnow_proxy(environ, start_response,
+                              path[len("/images/viewnow/"):])
 
     if path == "/" and method == "GET":
         body = page_hub(params, base_href)
@@ -9030,8 +14905,22 @@ def application(environ, start_response):
                                   ("Content-Length", str(len(body)))])
         return [body]
 
-    if path == "/images" and method == "GET":
+    if path == "/images/library" and method == "GET":
         body = page_images(params, base_href)
+        start_response("200 OK", [("Content-Type", "text/html; charset=utf-8"),
+                                  ("Content-Length", str(len(body)))])
+        return [body]
+
+    if path == "/images/favlib" and method == "GET":
+        body = _viewnow_frontend(base_href)
+        if body is None:
+            body = page_images(params, base_href)
+        start_response("200 OK", [("Content-Type", "text/html; charset=utf-8"),
+                                  ("Content-Length", str(len(body)))])
+        return [body]
+
+    if path == "/images" and method == "GET":
+        body = page_images_batch(base_href)
         start_response("200 OK", [("Content-Type", "text/html; charset=utf-8"),
                                   ("Content-Length", str(len(body)))])
         return [body]
@@ -9054,8 +14943,147 @@ def application(environ, start_response):
                                   ("Content-Length", str(len(body)))])
         return [body]
 
+    if path == "/music/od" and method == "GET":
+        body = page_music_od(base_href)
+        start_response("200 OK", [("Content-Type", "text/html; charset=utf-8"),
+                                  ("Content-Length", str(len(body)))])
+        return [body]
+
+    if path == "/images/od" and method == "GET":
+        body = page_images_od(base_href)
+        start_response("200 OK", [("Content-Type", "text/html; charset=utf-8"),
+                                  ("Content-Length", str(len(body)))])
+        return [body]
+
+    if path == "/novels/od" and method == "GET":
+        body = page_novels(params, base_href)
+        start_response("200 OK", [("Content-Type", "text/html; charset=utf-8"),
+                                  ("Content-Length", str(len(body)))])
+        return [body]
+
+    if path.startswith("/novels/detail/") and method == "GET":
+        body = page_novel_detail(path[len("/novels/detail/"):],
+                                 base_href)
+        start_response("200 OK", [("Content-Type",
+                                   "text/html; charset=utf-8"),
+                                  ("Content-Length",
+                                   str(len(body)))])
+        return [body]
+    if path.startswith("/novels/read/") and method == "GET":
+        body = page_novelzip_reader(path[len("/novels/read/"):], base_href)
+        start_response("200 OK", [("Content-Type", "text/html; charset=utf-8"),
+                                  ("Content-Length", str(len(body)))])
+        return [body]
+
+    if path == "/images/batch" and method == "GET":
+        body = page_images_batch(base_href)
+        start_response("200 OK", [("Content-Type", "text/html; charset=utf-8"),
+                                  ("Content-Length", str(len(body)))])
+        return [body]
+
+    if path.startswith("/vendor/") and method == "GET":
+        name = os.path.basename(path)
+        vpath = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             "vendor", name)
+        if name in ("APlayer.min.js", "APlayer.min.css") and os.path.isfile(vpath):
+            with open(vpath, "rb") as f:
+                data = f.read()
+            ctype = ("text/javascript" if name.endswith(".js")
+                     else "text/css")
+            start_response("200 OK", [("Content-Type", ctype + "; charset=utf-8"),
+                                      ("Content-Length", str(len(data))),
+                                      ("Cache-Control", "public, max-age=86400")])
+            return [data]
+        return _json(start_response, "404 Not Found", {"ok": False})
+
+    if path == "/api/musbatch/state" and method == "GET":
+        return _json(start_response, "200 OK", _musbatch_state())
+
+    if path == "/api/musbatch/rotate" and method == "POST":
+        threading.Thread(target=_musbatch_build, daemon=True).start()
+        return _json(start_response, "200 OK", {"ok": True})
+
+    if path == "/api/musbatch/star" and method == "POST":
+        data = _read_json(environ)
+        return _json(start_response, "200 OK",
+                     _mus_star_toggle(str(data.get("zid") or "")))
+
+    if path == "/api/musbatch/stars" and method == "GET":
+        return _json(start_response, "200 OK",
+                     {"ok": True, "items": _mus_stars()})
+
+    if path.startswith("/api/musbatch/lyrics/") and method == "GET":
+        zid = path[len("/api/musbatch/lyrics/"):]
+        return _json(start_response, "200 OK", {"ok": True, "lyrics": _mus_lyrics(zid)})
+
+    if path.startswith("/api/musbatch/cover/") and method == "GET":
+        zid = path[len("/api/musbatch/cover/"):]
+        data, mime = _mus_cover(zid)
+        start_response("200 OK", [("Content-Type", mime),
+                                  ("Content-Length", str(len(data))),
+                                  ("Cache-Control", "public, max-age=86400")])
+        return [data]
+
+    if path.startswith("/api/musbatch/starfile/") and method == "GET":
+        zid = path[len("/api/musbatch/starfile/"):]
+        try:
+            meta, member = _zip_member(zid)
+        except Exception:
+            member = None
+        fpath = ""
+        ext = ""
+        if member is not None:
+            ext = member["name"].rsplit(".", 1)[-1].lower()
+            star_file = zid.replace(":", "_") + "." + ext
+            fpath = os.path.join(_mus_star_dir(), star_file)
+        else:
+            prefix = zid.replace(":", "_") + "."
+            try:
+                for fn in os.listdir(_mus_star_dir()):
+                    if fn.startswith(prefix):
+                        fpath = os.path.join(_mus_star_dir(), fn)
+                        ext = fn.rsplit(".", 1)[-1].lower() if "." in fn else ""
+                        break
+            except OSError:
+                pass
+        if not fpath or not os.path.isfile(fpath):
+            return _json(start_response, "404 Not Found", {"ok": False})
+        size = os.path.getsize(fpath)
+        range_hdr = environ.get("HTTP_RANGE") or ""
+        start, end = 0, size - 1
+        status = "200 OK"
+        m = re.fullmatch(r"bytes=(\d*)-(\d*)", range_hdr.strip())
+        if m and (m.group(1) or m.group(2)):
+            if m.group(1):
+                start = int(m.group(1))
+                end = int(m.group(2)) if m.group(2) else size - 1
+            else:
+                start = max(0, size - int(m.group(2)))
+            end = min(end, size - 1)
+            if start > end:
+                start_response("416 Range Not Satisfiable",
+                               [("Content-Range", "bytes */%d" % size)])
+                return [b""]
+            status = "206 Partial Content"
+        with open(fpath, "rb") as f:
+            f.seek(start)
+            data = f.read(end - start + 1)
+        out = [("Content-Type", _mime_for(ext)),
+               ("Accept-Ranges", "bytes"),
+               ("Content-Length", str(len(data)))]
+        if status.startswith("206"):
+            out.append(("Content-Range", "bytes %d-%d/%d" % (start, end, size)))
+        start_response(status, out)
+        return [data]
+
+    if path == "/music/library" and method == "GET":
+        body = page_music_batch(base_href)
+        start_response("200 OK", [("Content-Type", "text/html; charset=utf-8"),
+                                  ("Content-Length", str(len(body)))])
+        return [body]
+
     if path == "/music" and method == "GET":
-        body = page_music(params, base_href)
+        body = page_music_batch(base_href)
         start_response("200 OK", [("Content-Type", "text/html; charset=utf-8"),
                                   ("Content-Length", str(len(body)))])
         return [body]
@@ -9080,7 +15108,7 @@ def application(environ, start_response):
                                   ("Content-Length", str(len(body)))])
         return [body]
 
-    if path == "/feed" and method == "GET":
+    if path in ("/feed", "/feed/") and method == "GET":
         body = page_feed(base_href)
         start_response("200 OK", [("Content-Type", "text/html; charset=utf-8"),
                                   ("Cache-Control", "no-cache"),
@@ -9166,6 +15194,628 @@ def application(environ, start_response):
             return [b"not found"]
         return _serve_file_range(environ, start_response, local,
                                  _mime_for(file_row["ext"]))
+
+    if path.startswith("/api/pnplay/") and method == "GET":
+        # playnow (B2) video proxy, served in-process: loose files
+        # stream from B2 via Cloudflare (Range forwarded); videos
+        # inside ZIPs are extracted from the bucket ZIP and served
+        # from the in-memory cache (Range-aware).
+        bid = path[len("/api/pnplay/"):]
+        if not re.fullmatch(r"[0-9a-f]{12}", bid or ""):
+            start_response("404 Not Found",
+                           [("Content-Type", "text/plain")])
+            return [b"not found"]
+        entry = _pnb_resolve(bid)
+        if entry is None:
+            start_response("404 Not Found",
+                           [("Content-Type", "text/plain")])
+            return [b"not found"]
+        if entry.get("src") == "zip":
+            try:
+                data = _pnb_get_zip_video_bytes(entry)
+            except Exception:
+                start_response("502 Bad Gateway",
+                               [("Content-Type", "text/plain")])
+                return [b"zip video failed"]
+            total = len(data)
+            range_hdr = environ.get("HTTP_RANGE") or ""
+            m = re.match(r"bytes=(\d*)-(\d*)", range_hdr)
+            if m and (m.group(1) or m.group(2)):
+                st = int(m.group(1)) if m.group(1) else 0
+                en = int(m.group(2)) if m.group(2) else total - 1
+                en = min(en, total - 1)
+                if st > en:
+                    start_response("416 Range Not Satisfiable",
+                                   [("Content-Range", "bytes */%d" % total)])
+                    return [b""]
+                body = data[st:en + 1]
+                start_response("206 Partial Content", [
+                    ("Content-Type", "video/mp4"),
+                    ("Accept-Ranges", "bytes"),
+                    ("Content-Length", str(len(body))),
+                    ("Content-Range", "bytes %d-%d/%d" % (st, en, total)),
+                    ("Cache-Control", "no-store")])
+                return [body]
+            start_response("200 OK", [
+                ("Content-Type", "video/mp4"),
+                ("Accept-Ranges", "bytes"),
+                ("Content-Length", str(total)),
+                ("Cache-Control", "no-store")])
+            return [data]
+        try:
+            url = _pnb_play_cf_url(entry["file"])
+        except Exception:
+            start_response("502 Bad Gateway",
+                           [("Content-Type", "text/plain")])
+            return [b"playnow upstream unavailable"]
+        headers = {"Accept": "video/mp4", "User-Agent": _PNB_UA,
+                   "Accept-Language": "en-US,en;q=0.9",
+                   "Accept-Encoding": "identity"}
+        range_hdr = environ.get("HTTP_RANGE") or ""
+        if range_hdr:
+            headers["Range"] = range_hdr
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            resp = urllib.request.urlopen(req, timeout=120)
+        except urllib.error.HTTPError as e:
+            try:
+                body = e.read()
+            except Exception:
+                body = b""
+            start_response("%d %s" % (e.code, e.reason or "Error"),
+                           [("Content-Type", "text/plain"),
+                            ("Content-Length", str(len(body)))])
+            return [body]
+        except Exception:
+            start_response("502 Bad Gateway",
+                           [("Content-Type", "text/plain")])
+            return [b"playnow upstream unavailable"]
+        out = [("Content-Type",
+                resp.headers.get("Content-Type", "video/mp4")),
+               ("Accept-Ranges", "bytes"),
+               ("Cache-Control", "no-store")]
+        for h in ("Content-Length", "Content-Range"):
+            if resp.headers.get(h):
+                out.append((h, resp.headers.get(h)))
+        start_response("%d %s" % (resp.status, resp.reason or "OK"),
+                       out)
+        return _UpstreamBody(resp)
+
+    if path.startswith("/api/pndirect/") and method == "GET":
+        # Direct route: 302 to the native B2 download URL. ZIP
+        # entries cannot be served by B2 directly, so they fall
+        # back to the in-process pnplay proxy.
+        bid = path[len("/api/pndirect/"):]
+        if not re.fullmatch(r"[0-9a-f]{12}", bid or ""):
+            start_response("404 Not Found",
+                           [("Content-Type", "text/plain")])
+            return [b"not found"]
+        entry = _pnb_resolve(bid)
+        if entry is None:
+            start_response("404 Not Found",
+                           [("Content-Type", "text/plain")])
+            return [b"not found"]
+        if entry.get("src") == "zip":
+            start_response("302 Found",
+                           [("Location", "/web/vidlib/api/pnplay/" + bid)])
+            return [b""]
+        try:
+            url = _pnb_play_download_url(entry["file"])
+        except Exception:
+            start_response("502 Bad Gateway",
+                           [("Content-Type", "text/plain")])
+            return [b"direct failed"]
+        start_response("302 Found", [("Location", url)])
+        return [b""]
+
+    if path == "/api/odzip/list" and method == "GET":
+        kind = (params.get("kind") or "").strip()
+        if kind not in ODZIP_DIRS:
+            return _json(start_response, "400 Bad Request",
+                         {"ok": False, "message": "kind 无效"})
+        try:
+            idx = _odzip_index(ODZIP_DIRS[kind])
+            if kind == "novels":
+                _novel_local_sync_async()
+            return _json(start_response, "200 OK",
+                         {"ok": True, "zips": idx["zips"]})
+        except Exception as exc:
+            return _json(start_response, "500 Internal Server Error",
+                         {"ok": False, "message": str(exc)[:200]})
+
+    if path == "/api/odzip/members" and method == "GET":
+        kind = (params.get("kind") or "").strip()
+        zpath = (params.get("path") or "").strip()
+        if kind not in ODZIP_DIRS or not zpath:
+            return _json(start_response, "400 Bad Request",
+                         {"ok": False, "message": "参数无效"})
+        try:
+            return _json(start_response, "200 OK",
+                         {"ok": True, "members": _odzip_members(zpath, kind)})
+        except Exception as exc:
+            return _json(start_response, "500 Internal Server Error",
+                         {"ok": False, "message": str(exc)[:200]})
+
+    if path.startswith("/api/odzip/thumb/") and method == "GET":
+        zid = path[len("/api/odzip/thumb/"):]
+        thumb = _odzip_thumb(zid)
+        if not thumb:
+            start_response("404 Not Found", [("Content-Type", "text/plain")])
+            return [b"not found"]
+        with open(thumb, "rb") as fh:
+            data = fh.read()
+        start_response("200 OK", [("Content-Type", "image/jpeg"),
+                                  ("Cache-Control", "private, max-age=86400"),
+                                  ("Content-Length", str(len(data)))])
+        return [data]
+
+
+
+
+
+    if path == "/api/novelzip/probe" and method == "POST":
+        _novel_probe_async()
+        return _json(start_response, "200 OK", {"ok": True})
+
+    if path == "/api/novelzip/probestatus" and method == "GET":
+        return _json(start_response, "200 OK",
+                     dict(_NOVEL_PROBE_STATE, ok=True))
+
+    if path == "/api/novelzip/localstatus" and method == "GET":
+        return _json(start_response, "200 OK", _novel_local_status())
+
+    if path == "/api/novelzip/sync" and method == "POST":
+        _novel_local_sync_async()
+        return _json(start_response, "200 OK", {"ok": True})
+
+    if path == "/api/novelzip/export" and method == "POST":
+        try:
+            return _json(start_response, "200 OK", _novel_state_export())
+        except Exception as exc:
+            return _json(start_response, "503 Service Unavailable",
+                         {"ok": False, "message": str(exc)[:200]})
+
+    if path == "/api/novelzip/states" and method == "GET":
+        _novel_zip_table()
+        with _db() as conn:
+            rows = conn.execute(
+                "SELECT zid, title, chapter, percent, star, updated_at "
+                "FROM novel_zip_read ORDER BY updated_at DESC").fetchall()
+        return _json(start_response, "200 OK", {"ok": True, "rows": [
+            {"zid": r["zid"], "title": r["title"], "chapter": r["chapter"],
+             "percent": r["percent"], "star": r["star"]} for r in rows]})
+
+    m = re.fullmatch(r"/api/novelzip/([0-9a-f]+:\d+)", path)
+    if m and method == "GET":
+        if m.group(1) in _novel_deleted():
+            return _json(start_response, "404 Not Found",
+                         {"ok": False, "message": "该书已删除"})
+        try:
+            return _json(start_response, "200 OK", _novel_zip_info(m.group(1)))
+        except Exception as exc:
+            return _json(start_response, "503 Service Unavailable",
+                         {"ok": False, "message": str(exc)[:200]})
+
+    m = re.fullmatch(r"/api/novelzip/([0-9a-f]+:\d+)/full", path)
+    if m and method == "GET":
+        zid = m.group(1)
+        if zid in _novel_deleted():
+            return _json(start_response, "404 Not Found",
+                         {"ok": False, "message": "该书已删除"})
+        try:
+            info = _novel_zip_info(zid)
+            if (info.get("char_count") or 0) >= NOVEL_SHORT_MAX:
+                return _json(start_response, "400 Bad Request",
+                             {"ok": False,
+                              "message": "仅短篇支持整本加载。"})
+            text, _h = _novel_zip_text(zid)
+            return _json(start_response, "200 OK",
+                         {"ok": True, "text": text})
+        except Exception as exc:
+            return _json(start_response, "503 Service Unavailable",
+                         {"ok": False, "message": str(exc)[:200]})
+
+    m = re.fullmatch(r"/api/novelzip/([0-9a-f]+:\d+)/chapter", path)
+    if m and method == "GET":
+        zid = m.group(1)
+        if zid in _novel_deleted():
+            return _json(start_response, "404 Not Found",
+                         {"ok": False, "message": "该书已删除"})
+        try:
+            try:
+                idx = int(params.get("i") or "0")
+            except Exception:
+                idx = 0
+            got = _novel_chapter_slice(zid, idx)
+            if got is None:
+                return _json(start_response, "404 Not Found",
+                             {"ok": False, "message": "章节不存在。"})
+            return _json(start_response, "200 OK", {
+                "ok": True, "index": idx, "title": got[0],
+                "text": got[1]})
+        except Exception as exc:
+            return _json(start_response, "503 Service Unavailable",
+                         {"ok": False, "message": str(exc)[:200]})
+
+    if path == "/api/novelzip/progress" and method == "POST":
+        data = _read_json(environ)
+        zid = str(data.get("zid") or "")
+        if not re.fullmatch(r"[0-9a-f]+:\d+", zid):
+            return _json(start_response, "400 Bad Request",
+                         {"ok": False, "message": "参数无效。"})
+        _novel_zip_table()
+        with _db() as conn:
+            conn.execute(
+                "INSERT INTO novel_zip_read(zid, title, chapter, offset, "
+                "percent, updated_at) VALUES(?,?,?,?,?,?) "
+                "ON CONFLICT(zid) DO UPDATE SET "
+                "title=CASE WHEN excluded.title != '' THEN excluded.title "
+                "ELSE novel_zip_read.title END, "
+                "chapter=excluded.chapter, offset=excluded.offset, "
+                "percent=excluded.percent, updated_at=excluded.updated_at",
+                (zid, str(data.get("title") or "")[:200],
+                 int(data.get("chapter") or 0), int(data.get("offset") or 0),
+                 max(0.0, min(100.0, float(data.get("percent") or 0))),
+                 time.time()))
+        _novel_state_mark_dirty()
+        return _json(start_response, "200 OK", {"ok": True})
+
+    if path == "/api/novelzip/rate" and method == "POST":
+        data = _read_json(environ)
+        zid = str(data.get("zid") or "")
+        try:
+            cur = _novel_user_set(zid, rating=data.get("rating"))
+        except Exception as exc:
+            return _json(start_response, "400 Bad Request",
+                         {"ok": False, "message": str(exc)[:200]})
+        return _json(start_response, "200 OK",
+                     {"ok": True, "user": cur})
+
+    if path == "/api/novelzip/status" and method == "POST":
+        data = _read_json(environ)
+        zid = str(data.get("zid") or "")
+        try:
+            cur = _novel_user_set(zid, status=data.get("status"))
+        except Exception as exc:
+            return _json(start_response, "400 Bad Request",
+                         {"ok": False, "message": str(exc)[:200]})
+        return _json(start_response, "200 OK",
+                     {"ok": True, "user": cur})
+
+    if path == "/api/novelzip/mark-deleted" and method == "POST":
+        data = _read_json(environ)
+        zids = data.get("zids") or []
+        if isinstance(zids, str):
+            zids = [zids]
+        n = _novel_mark_deleted(zids, str(data.get("reason") or ""))
+        return _json(start_response, "200 OK",
+                     {"ok": True, "marked": n})
+
+    if path == "/api/novelzip/restore" and method == "POST":
+        data = _read_json(environ)
+        zids = data.get("zids") or []
+        if isinstance(zids, str):
+            zids = [zids]
+        n = _novel_restore(zids)
+        return _json(start_response, "200 OK",
+                     {"ok": True, "restored": n})
+
+    if path == "/api/novelzip/mark-deleted-filter" and method == "POST":
+        data = _read_json(environ)
+        _qs = data.get("params") or ""
+        if isinstance(_qs, dict):
+            _params = {k: (v[0] if isinstance(v, list) else v)
+                       for k, v in _qs.items()}
+        else:
+            _params = {k: v[0] for k, v in
+                       urllib.parse.parse_qs(str(_qs)).items()}
+        _fkeys = ("q", "f", "genre", "era", "pov", "meat", "comp",
+                  "band", "author")
+        if not any((_params.get(k) or "").strip() for k in _fkeys):
+            return _json(start_response, "400 Bad Request",
+                         {"ok": False,
+                          "message": "请先用筛选或搜索限定范围。"})
+        _fitems = _novel_apply_filters(_novel_build_items(), _params)
+        if data.get("preview"):
+            return _json(start_response, "200 OK",
+                         {"ok": True, "count": len(_fitems),
+                          "titles": [i["title"] for i in _fitems]})
+        if not data.get("confirm"):
+            return _json(start_response, "400 Bad Request",
+                         {"ok": False, "message": "缺少二次确认。"})
+        _n = _novel_mark_deleted([i["zid"] for i in _fitems],
+                                 "筛选全部标记删除")
+        return _json(start_response, "200 OK",
+                     {"ok": True, "marked": _n,
+                      "count": len(_fitems)})
+
+    if path == "/api/novelzip/refresh-catalog" and method == "POST":
+        _items = _novel_catalog(refresh=True)
+        return _json(start_response, "200 OK",
+                     {"ok": True, "count": len(_items)})
+
+    if path == "/api/novelzip/openings" and method == "GET":
+        zids = [z for z in (params.get("zids") or "")
+                .split(",") if z][:40]
+        try:
+            return _json(start_response, "200 OK",
+                         {"ok": True, "openings":
+                          _novel_openings_for(zids)})
+        except Exception as exc:
+            return _json(start_response,
+                         "503 Service Unavailable",
+                         {"ok": False,
+                          "message": str(exc)[:200]})
+
+    m = re.fullmatch(r"/api/novelzip/([0-9a-f]+:\d+)/opening",
+                     path)
+    if m and method == "GET":
+        if m.group(1) in _novel_deleted():
+            return _json(start_response, "404 Not Found",
+                         {"ok": False,
+                          "message": "该书已删除"})
+        try:
+            return _json(start_response, "200 OK",
+                         {"ok": True, "opening":
+                          _novel_opening_text(m.group(1))})
+        except Exception as exc:
+            return _json(start_response,
+                         "503 Service Unavailable",
+                         {"ok": False,
+                          "message": str(exc)[:200]})
+
+    if path == "/api/novelzip/star" and method == "POST":
+        data = _read_json(environ)
+        zid = str(data.get("zid") or "")
+        if not re.fullmatch(r"[0-9a-f]+:\d+", zid):
+            return _json(start_response, "400 Bad Request",
+                         {"ok": False, "message": "参数无效。"})
+        _novel_zip_table()
+        with _db() as conn:
+            conn.execute(
+                "INSERT INTO novel_zip_read(zid, title, star, updated_at) "
+                "VALUES(?,?,?,?) ON CONFLICT(zid) DO UPDATE SET "
+                "star=excluded.star, "
+                "title=CASE WHEN excluded.title != '' THEN excluded.title "
+                "ELSE novel_zip_read.title END, "
+                "updated_at=excluded.updated_at",
+                (zid, str(data.get("title") or "")[:200],
+                 1 if data.get("star") else 0, time.time()))
+        _novel_state_mark_dirty()
+        return _json(start_response, "200 OK", {"ok": True})
+
+    if path == "/api/odbatch/state" and method == "GET":
+        try:
+            return _json(start_response, "200 OK", _imgbatch_state())
+        except Exception as exc:
+            return _json(start_response, "500 Internal Server Error",
+                         {"ok": False, "message": str(exc)[:200]})
+
+    if path == "/api/odbatch/rotate" and method == "POST":
+        threading.Thread(target=_imgbatch_build, daemon=True).start()
+        return _json(start_response, "200 OK", {"ok": True})
+
+    if path == "/api/odbatch/seen" and method == "POST":
+        data = _read_json(environ)
+        now = time.time()
+        with _db() as conn:
+            for zid in data.get("zids") or []:
+                conn.execute(
+                    "INSERT INTO zip_state(zid, seen_at) VALUES(?, ?) "
+                    "ON CONFLICT(zid) DO UPDATE SET seen_at = "
+                    "CASE WHEN zip_state.seen_at = 0 THEN excluded.seen_at "
+                    "ELSE zip_state.seen_at END", (str(zid), now))
+        return _json(start_response, "200 OK", {"ok": True})
+
+    if path == "/api/odbatch/star" and method == "POST":
+        data = _read_json(environ)
+        zid = str(data.get("zid") or "")
+        star = bool(data.get("star"))
+        if not zid:
+            return _json(start_response, "400 Bad Request",
+                         {"ok": False, "message": "参数无效"})
+        _zip_ensure(zid)
+        with _db() as conn:
+            conn.execute("UPDATE zip_state SET mark = ?, mark_at = ? WHERE zid = ?",
+                         (1 if star else 0, time.time() if star else 0, zid))
+        if star:
+            _star_stage(zid)
+        else:
+            _star_unstage(zid)
+        return _json(start_response, "200 OK", {"ok": True, "star": star})
+
+    if path == "/api/odbatch/starpack" and method == "POST":
+        threading.Thread(target=lambda: _star_pack_check(force=True),
+                         daemon=True).start()
+        return _json(start_response, "200 OK", {"ok": True})
+
+    if path == "/api/odbatch/stars" and method == "GET":
+        _star_table()
+        with _db() as conn:
+            rows = conn.execute(
+                "SELECT a.zid AS zid, s.title AS title FROM star_archive a "
+                "LEFT JOIN zip_state s ON s.zid = a.zid WHERE s.mark = 1 "
+                "ORDER BY a.staged_at DESC").fetchall()
+        items = [{"zid": r["zid"], "title": r["title"] or r["zid"],
+                  "seen": True, "star": True} for r in rows]
+        return _json(start_response, "200 OK", {"ok": True, "items": items})
+
+    if path.startswith("/api/odbatch/img/") and method == "GET":
+        zid = path[len("/api/odbatch/img/"):]
+        data, member = _imgbatch_member_bytes(zid)
+        if data is None:
+            start_response("404 Not Found", [("Content-Type", "text/plain")])
+            return [b"not found"]
+        ext = member["name"].rsplit(".", 1)[-1].lower() if "." in member["name"] else ""
+        ctype = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png",
+                 "webp": "image/webp", "gif": "image/gif",
+                 "bmp": "image/bmp"}.get(ext, "application/octet-stream")
+        start_response("200 OK", [("Content-Type", ctype),
+                                  ("Cache-Control", "private, max-age=86400"),
+                                  ("Content-Length", str(len(data)))])
+        return [data]
+
+    if path.startswith("/api/favplay/") and method == "GET":
+        rest = path[len("/api/favplay/"):]
+        pack_name, _, idx_s = rest.partition("/")
+        pack_name = os.path.basename(pack_name)
+        pack_path = os.path.join(_fav_dir(), pack_name)
+        man = _fav_manifest()
+        pack = None
+        for p in man["packs"]:
+            if p.get("name") == pack_name:
+                pack = p
+                break
+        try:
+            idx = int(idx_s)
+        except Exception:
+            idx = -1
+        if pack is None or idx < 0 or idx >= len(pack.get("items") or []) \
+                or not os.path.exists(pack_path):
+            start_response("404 Not Found",
+                           [("Content-Type", "text/plain")])
+            return [b"not found"]
+        it = pack["items"][idx]
+        arc = it["zid"].replace(":", "_") + "." + (it.get("ext") or "mp4")
+        meta = _zip_meta_local(pack_path, pack_path)
+        member = None
+        for m in meta["members"]:
+            if m["name"] == arc:
+                member = m
+                break
+        if member is None:
+            start_response("404 Not Found",
+                           [("Content-Type", "text/plain")])
+            return [b"not found"]
+        size = member["size"]
+        range_hdr = environ.get("HTTP_RANGE") or ""
+        start, end = 0, size - 1
+        status = "200 OK"
+        m = re.fullmatch(r"bytes=(\d*)-(\d*)", range_hdr.strip())
+        if m and (m.group(1) or m.group(2)):
+            if m.group(1):
+                start = int(m.group(1))
+                end = int(m.group(2)) if m.group(2) else size - 1
+            else:
+                start = max(0, size - int(m.group(2)))
+            end = min(end, size - 1)
+            if start > end:
+                start_response("416 Range Not Satisfiable",
+                               [("Content-Range", "bytes */%d" % size)])
+                return [b""]
+            status = "206 Partial Content"
+        ext = member["name"].rsplit(".", 1)[-1].lower()
+        out = [("Content-Type", _mime_for(ext)),
+               ("Accept-Ranges", "bytes"),
+               ("Cache-Control", "no-store"),
+               ("Content-Length", str(end - start + 1))]
+        if status.startswith("206"):
+            out.append(("Content-Range",
+                        "bytes %d-%d/%d" % (start, end, size)))
+        start_response(status, out)
+        info = _fs_info(pack_path, member)
+        if info:
+            return _fs_stream(pack_path, member, info, start, end)
+        return _zip_stream_local(pack_path, member, start, end)
+
+    if path.startswith("/api/zipplay/") and method == "GET":
+        zid = path[len("/api/zipplay/"):]
+        meta, member = _zip_member(zid)
+        if member is None:
+            start_response("404 Not Found",
+                           [("Content-Type", "text/plain")])
+            return [b"not found"]
+        size = member["size"]
+        range_hdr = environ.get("HTTP_RANGE") or ""
+        start, end = 0, size - 1
+        status = "200 OK"
+        m = re.fullmatch(r"bytes=(\d*)-(\d*)", range_hdr.strip())
+        if m and (m.group(1) or m.group(2)):
+            if m.group(1):
+                start = int(m.group(1))
+                end = int(m.group(2)) if m.group(2) else size - 1
+            else:
+                start = max(0, size - int(m.group(2)))
+            end = min(end, size - 1)
+            if start > end:
+                start_response("416 Range Not Satisfiable",
+                               [("Content-Range", "bytes */%d" % size)])
+                return [b""]
+            status = "206 Partial Content"
+        ext = member["name"].rsplit(".", 1)[-1].lower()
+        out = [("Content-Type", _mime_for(ext)),
+               ("Accept-Ranges", "bytes"),
+               ("Cache-Control", "no-store"),
+               ("Content-Length", str(end - start + 1))]
+        if status.startswith("206"):
+            out.append(("Content-Range",
+                        "bytes %d-%d/%d" % (start, end, size)))
+        start_response(status, out)
+        if meta.get("local"):
+            info = _fs_info(meta["local"], member)
+            if info:
+                return _fs_stream(meta["local"], member, info, start, end)
+            return _zip_stream_local(meta["local"], member, start, end)
+        if member["method"] == 0:
+            doff = _zip_data_offset(meta["path"], member)
+            resp = _od_fetch(meta["path"],
+                             "bytes=%d-%d" % (doff + start, doff + end),
+                             timeout=300)
+            return _UpstreamBody(resp)
+        return _zip_inflate_stream(meta["path"], member, start, end)
+
+    if path == "/api/zip-default" and method == "GET":
+        return _json(start_response, "200 OK",
+                     {"ok": True, "zip_path": _zip_default_path()})
+
+    if path == "/api/zip-default" and method == "POST":
+        data = _read_json(environ)
+        try:
+            saved = _zip_set_default(data.get("zip_path"))
+            meta = _zip_meta(saved)
+            count = sum(1 for m in meta["members"]
+                        if m["name"].rsplit(".", 1)[-1].lower() in ZIP_VIDEO_EXTS)
+        except Exception as exc:
+            return _json(start_response, "400 Bad Request",
+                         {"ok": False, "message": str(exc)[:200]})
+        return _json(start_response, "200 OK",
+                     {"ok": True, "zip_path": saved, "videos": count})
+
+    if path == "/api/zip-list" and method == "GET":
+        try:
+            idx = _zip_index()
+        except Exception:
+            idx = {"zips": []}
+        batch = _zip_batch() or {}
+        cached = set((batch.get("local") or {}).keys())
+        years = {}
+        for z in idx.get("zips") or []:
+            years.setdefault(z.get("year") or "其他", []).append(
+                {"path": z["path"], "size": z.get("size") or 0,
+                 "cached": z["path"] in cached})
+        items = []
+        try:
+            items = _zip_items()
+        except Exception:
+            items = []
+        return _json(start_response, "200 OK",
+                     {"ok": True, "years": years,
+                      "batch": {"zips": batch.get("zips") or [],
+                                "busy": _zip_batch_state["busy"],
+                                "created_at": batch.get("created_at") or 0},
+                      "items": items})
+
+    if path == "/api/zip-batch/refresh" and method == "POST":
+        threading.Thread(target=_zip_refresh_batch, daemon=True).start()
+        return _json(start_response, "200 OK", {"ok": True, "busy": True})
+
+    if path == "/api/zip-export" and method == "POST":
+        try:
+            return _json(start_response, "200 OK",
+                         {"ok": True, **_zip_export_marks()})
+        except Exception as exc:
+            return _json(start_response, "502 Bad Gateway",
+                         {"ok": False, "message": str(exc)[:200]})
 
     if path == "/api/music/list" and method == "GET":
         return _json(start_response, "200 OK",
@@ -9424,6 +16074,9 @@ def application(environ, start_response):
         mode = params.get("mode") or "random"
         seen_f = params.get("seen") or "unseen"
         mark_f = params.get("mark") or ""
+        src_f = params.get("src") or "vpsod"
+        if src_f not in ("drive", "playnow", "vpsod", "all", "fav"):
+            src_f = "vpsod"
         q = (params.get("q") or "").strip()
         try:
             seed = int(params.get("seed") or 0)
@@ -9437,86 +16090,284 @@ def application(environ, start_response):
             limit = min(20, max(1, int(params.get("limit") or 12)))
         except Exception:
             limit = 12
-        where, args = [], []
-        if q:
-            where.append(
-                "(e.title LIKE ? OR e.tags LIKE ? OR e.source LIKE ?)")
-            like = "%" + q + "%"
-            args += [like, like, like]
-        if seen_f == "unseen":
-            where.append("(e.seen_at IS NULL OR e.seen_at = 0)")
-        elif seen_f == "seen":
-            where.append("(e.seen_at IS NOT NULL AND e.seen_at > 0)")
-        if mark_f == "liked":
-            where.append("e.mark = 1")
-        elif mark_f == "disliked":
-            where.append("e.mark = 2")
-        elif mark_f != "any":
-            where.append("e.mark != 2")
-        lib_row = _library_by_id(params.get("lib")) \
-            if params.get("lib") else None
-        if lib_row is None or lib_row["kind"] != "video":
-            lib_row = _default_library("video")
-        if lib_row is not None:
-            where.append("e.library_id = ?")
-            args.append(lib_row["id"])
-        sql = _ENTRY_COLS
-        if where:
-            sql += "WHERE " + " AND ".join(where) + " "
-        sql += "ORDER BY e.id ASC"
-        with _db() as conn:
-            rows = conn.execute(sql, args).fetchall()
-        rows = [r for r in rows if (r["kind"] or _kind(r["ext"])) == "video"]
-        total = len(rows)
-        if mode == "random":
-            pool = [r for r in rows if _cache_file(r)]
-            random.Random(seed).shuffle(rows)
-            if pool:
-                # Fake-random opener: the first slot is drawn from
-                # the server-cache pool (deterministic for a given
-                # seed, so pagination stays stable) and starts
-                # instantly; the genuinely shuffled rest buffers
-                # behind it.  A thin pool is topped up in the
-                # background with random archived shorts.
-                pick = pool[seed % len(pool)]
-                rows.remove(pick)
-                rows.insert(0, pick)
-                if offset == 0 and len(pool) < 3:
-                    extra = [r for r in rows[1:]
-                             if r["status"] == "archived"
-                             and (r["size"] or 0) <= SHORT_MAX_BYTES
-                             and not _cache_file(r)]
-                    random.Random(seed + 7).shuffle(extra)
-                    for r in extra[:3 - len(pool)]:
-                        _cache_warm(r)
+        drive_rows = []
+        dk_by_id = {}
+        seen_dks = set()
+        disliked_dks = set()
+        if src_f in ("drive", "all"):
+            where, args = [], []
+            if q:
+                where.append(
+                    "(e.title LIKE ? OR e.tags LIKE ? OR e.source LIKE ?)")
+                like = "%" + q + "%"
+                args += [like, like, like]
+            # NOTE: seen/mark are NOT filtered in SQL. They change
+            # while the user scrolls (auto-mark seen after 3 s), so
+            # filtering here would reshuffle the list on every page
+            # and re-emit items (duplicate slides). They are applied
+            # in Python after the shuffle/order below.
+            lib_row = _library_by_id(params.get("lib")) \
+                if params.get("lib") else None
+            if lib_row is None or lib_row["kind"] != "video":
+                lib_row = _default_library("video")
+            if lib_row is not None:
+                where.append("e.library_id = ?")
+                args.append(lib_row["id"])
+            sql = _ENTRY_COLS
+            if where:
+                sql += "WHERE " + " AND ".join(where) + " "
+            sql += "ORDER BY e.id ASC"
+            with _db() as conn:
+                rows = conn.execute(sql, args).fetchall()
+            rows = [r for r in rows
+                    if (r["kind"] or _kind(r["ext"])) == "video"]
+            if mode == "random":
+                pool = [r for r in rows if _cache_file(r)]
+                random.Random(seed).shuffle(rows)
+                if pool:
+                    # Fake-random opener: the first slot is drawn from
+                    # the server-cache pool (deterministic for a given
+                    # seed, so pagination stays stable) and starts
+                    # instantly; the genuinely shuffled rest buffers
+                    # behind it.  A thin pool is topped up in the
+                    # background with random archived shorts.
+                    pick = pool[seed % len(pool)]
+                    rows.remove(pick)
+                    rows.insert(0, pick)
+                    if offset == 0 and len(pool) < 3:
+                        extra = [r for r in rows[1:]
+                                 if r["status"] == "archived"
+                                 and (r["size"] or 0) <= SHORT_MAX_BYTES
+                                 and not _cache_file(r)]
+                        random.Random(seed + 7).shuffle(extra)
+                        for r in extra[:3 - len(pool)]:
+                            _cache_warm(r)
+            else:
+                rows.sort(key=lambda r: (-(r["created_at"] or 0),
+                                         -(r["id"] or 0)))
+            for r in rows:
+                dks = _drive_dks(r)
+                dk_by_id[r["id"]] = dks
+                if r["seen_at"]:
+                    seen_dks.update(dks)
+                if (r["mark"] or 0) == 2:
+                    disliked_dks.update(dks)
+            # Filter AFTER the shuffle/order (see NOTE above): the
+            # relative order of surviving items is then stable, so
+            # pagination never re-emits an item.
+            if seen_f == "unseen":
+                rows = [r for r in rows if not r["seen_at"]]
+            elif seen_f == "seen":
+                rows = [r for r in rows if r["seen_at"]]
+            if mark_f == "liked":
+                rows = [r for r in rows if (r["mark"] or 0) == 1]
+            elif mark_f == "disliked":
+                rows = [r for r in rows if (r["mark"] or 0) == 2]
+            elif mark_f != "any":
+                rows = [r for r in rows if (r["mark"] or 0) != 2]
+            drive_rows = rows
+        pn_items = []
+        if src_f in ("playnow", "all"):
+            state = _playnow_state_map()
+            ql = q.lower()
+            for it in _playnow_catalog():
+                title = _pn_title(it)
+                st = state.get(it["id"]) or {}
+                pn_items.append({
+                    "id": "pn:" + it["id"], "title": title, "tags": "",
+                    "author": _parse_author(title), "likes": _parse_likes(title), "search_query": _search_query(title, _parse_author(title)),
+                    "dks": [_dk_name(title, _parse_author(title))],
+                    "source": "playnow", "duration": 0,
+                    "size": it.get("size") or 0, "ext": "mp4",
+                    "width": 0, "height": 0,
+                    "seen": bool(st.get("seen_at")),
+                    "pos": st.get("play_pos") or 0,
+                    "mark": st.get("mark") or 0, "thumb": "",
+                    "stream": "api/pnplay/" + it["id"],
+                    "short": (it.get("size") or 0) <= SHORT_MAX_BYTES,
+                    "cached": False,
+                    "is_zip": it.get("src") == "zip",
+                })
+            # Stable input order first (catalog order is not
+            # guaranteed), then shuffle, then filter: seen/mark
+            # change while scrolling, so filtering before the
+            # shuffle would reshuffle every page and re-emit
+            # items (duplicate slides across pages).
+            for x in pn_items:
+                if x["seen"]:
+                    seen_dks.update(x.get("dks") or [])
+                if x["mark"] == 2:
+                    disliked_dks.update(x.get("dks") or [])
+            if mode == "random":
+                pn_items.sort(key=lambda x: x["id"])
+                random.Random(seed + 1009).shuffle(pn_items)
+            if q:
+                pn_items = [x for x in pn_items
+                            if ql in x["title"].lower()]
+            if seen_f == "unseen":
+                pn_items = [x for x in pn_items if not x["seen"]]
+            elif seen_f == "seen":
+                pn_items = [x for x in pn_items if x["seen"]]
+            if mark_f == "liked":
+                pn_items = [x for x in pn_items if x["mark"] == 1]
+            elif mark_f == "disliked":
+                pn_items = [x for x in pn_items if x["mark"] == 2]
+            elif mark_f != "any":
+                pn_items = [x for x in pn_items if x["mark"] != 2]
+        zv_items = []
+        if src_f in ("vpsod", "all"):
+            try:
+                zv_items = _zip_items()
+            except Exception:
+                zv_items = []
+            for x in zv_items:
+                if x["seen"]:
+                    seen_dks.update(x.get("dks") or [])
+                if x["mark"] == 2:
+                    disliked_dks.update(x.get("dks") or [])
+            if mode == "random" and zv_items:
+                # True random order: stable input order first, then a
+                # seeded shuffle (filtering happens after, so seen/mark
+                # changes while scrolling cannot reshuffle pages).
+                zv_items.sort(key=lambda x: x["id"])
+                random.Random(seed + 2003).shuffle(zv_items)
+            if q:
+                ql = q.lower()
+                zv_items = [x for x in zv_items if ql in x["title"].lower()]
+            if seen_f == "unseen":
+                zv_items = [x for x in zv_items if not x["seen"]]
+            elif seen_f == "seen":
+                zv_items = [x for x in zv_items if x["seen"]]
+            if mark_f == "liked":
+                zv_items = [x for x in zv_items if x["mark"] == 1]
+            elif mark_f == "disliked":
+                zv_items = [x for x in zv_items if x["mark"] == 2]
+            elif mark_f != "any":
+                zv_items = [x for x in zv_items if x["mark"] != 2]
+        fav_items = []
+        if src_f == "fav":
+            try:
+                fav_items = _fav_items()
+            except Exception:
+                fav_items = []
+            if mode == "random" and fav_items:
+                fav_items.sort(key=lambda x: x["id"])
+                random.Random(seed + 3001).shuffle(fav_items)
+            if q:
+                ql = q.lower()
+                fav_items = [x for x in fav_items if ql in x["title"].lower()]
+            if mark_f == "liked":
+                fav_items = [x for x in fav_items if x["mark"] == 1]
+            elif mark_f == "disliked":
+                fav_items = [x for x in fav_items if x["mark"] == 2]
+            elif mark_f != "any":
+                fav_items = [x for x in fav_items if x["mark"] != 2]
+        opener = None
+        drive_list = [{"row": r, "dks": dk_by_id.get(r["id"], [])} for r in drive_rows]
+        pn_list = [{"pn": it, "dks": it.get("dks") or []} for it in pn_items]
+        zv_list = [{"zv": it, "dks": it.get("dks") or []} for it in zv_items]
+        fav_list = [{"zv": it, "dks": []} for it in fav_items]
+        if src_f == "all" and mode == "random" and drive_list:
+            # Keep the instant-start opener (a server-cached Drive
+            # short) in the first slot even after interleaving.
+            # Offset-independent so pagination stays stable.
+            opener = drive_list.pop(0)
+        if src_f == "drive":
+            merged = drive_list
+        elif src_f == "playnow":
+            merged = pn_list
+        elif src_f == "vpsod":
+            merged = zv_list
+        elif src_f == "fav":
+            merged = fav_list
         else:
-            rows.sort(key=lambda r: (-(r["created_at"] or 0),
-                                     -(r["id"] or 0)))
-        page_rows = rows[offset:offset + limit]
+            merged = _merge_feed_lists(drive_list,
+                                       _merge_feed_lists(pn_list, zv_list))
+        if opener is not None:
+            merged.insert(0, opener)
+        kept = []
+        kept_keys = set()
+        for m in merged:
+            dks = set(m.get("dks") or [])
+            if seen_f == "unseen" and dks & seen_dks:
+                continue
+            if mark_f not in ("any", "disliked") and dks & disliked_dks:
+                continue
+            if dks & kept_keys:
+                continue
+            kept.append(m)
+            kept_keys.update(dks)
+        merged = kept
+        total = len(merged)
+        page = merged[offset:offset + limit]
         items = []
-        for r in page_rows:
-            items.append({
-                "id": r["id"], "title": r["title"], "tags": r["tags"],
-                "source": r["source"], "duration": r["duration"] or 0,
-                "size": r["size"] or 0, "ext": r["ext"],
-                "width": r["width"] or 0, "height": r["height"] or 0,
-                "seen": bool(r["seen_at"]), "pos": r["play_pos"] or 0,
-                "mark": r["mark"] or 0,
-                "thumb": "thumb/" + r["hash"],
-                "stream": "file/" + r["hash"],
-                "short": (r["size"] or 0) <= SHORT_MAX_BYTES,
-                "cached": bool(_cache_file(r)),
-            })
+        page_rows = []
+        for m in page:
+            if "row" in m:
+                r = m["row"]
+                page_rows.append(r)
+                items.append({
+                    "id": r["id"], "title": r["title"],
+                    "tags": r["tags"],
+                    "author": (r["artist"] or _parse_author(r["title"])),
+                    "likes": _parse_likes(r["title"]),
+                    "search_query": _search_query(r["title"], r["artist"] or _parse_author(r["title"])),
+                    "source": r["source"],
+                    "duration": r["duration"] or 0,
+                    "size": r["size"] or 0, "ext": r["ext"],
+                    "width": r["width"] or 0,
+                    "height": r["height"] or 0,
+                    "seen": bool(r["seen_at"]),
+                    "pos": r["play_pos"] or 0,
+                    "mark": r["mark"] or 0,
+                    "thumb": "thumb/" + r["hash"],
+                    "stream": "file/" + r["hash"],
+                    "short": (r["size"] or 0) <= SHORT_MAX_BYTES,
+                    "cached": bool(_cache_file(r)), "local": bool(_cache_file(r)),
+                })
+            elif "zv" in m:
+                it = m["zv"]
+                items.append(it)
+                _zip_ensure(it["id"][3:], it["title"])
+            else:
+                it = m["pn"]
+                items.append(it)
+                _playnow_ensure(it["id"][3:], it["title"])
         for r in page_rows[:4]:
             if r["status"] == "archived":
                 _cache_warm(r)
+        warm_zids = [it["id"][3:] for it in items
+                     if it.get("source") in ("vpsod", "fav")
+                     and str(it.get("id", "")).startswith("zv:")]
+        if warm_zids:
+            threading.Thread(target=_fs_warm, args=(warm_zids,),
+                             daemon=True).start()
         return _json(start_response, "200 OK",
                      {"ok": True, "items": items, "total": total,
-                      "done": offset + len(page_rows) >= total})
+                      "done": offset + len(page) >= total})
 
     if path == "/api/seen" and method == "POST":
         data = _read_json(environ)
-        entry = get_entry(data.get("id"))
+        rid = data.get("id")
+        if _is_zv_id(rid):
+            zid = rid[3:]
+            _zip_ensure(zid, (data.get("title") or "")[:200])
+            with _db() as conn:
+                conn.execute(
+                    "UPDATE zip_state SET seen_at = ? WHERE zid = ?",
+                    (time.time() if data.get("seen") else 0, zid))
+            return _json(start_response, "200 OK", {"ok": True})
+        rid = data.get("id")
+        if _is_pn_id(rid):
+            bid = rid[3:]
+            _playnow_ensure(bid, (data.get("title") or "")[:200])
+            with _db() as conn:
+                conn.execute(
+                    "UPDATE playnow_state SET seen_at = ? WHERE bid = ?",
+                    (time.time() if data.get("seen") else 0, bid))
+            _sync_playnow_export()
+            return _json(start_response, "200 OK", {"ok": True})
+        entry = get_entry(rid)
         if entry is not None:
             with _db() as conn:
                 conn.execute(
@@ -9527,7 +16378,63 @@ def application(environ, start_response):
 
     if path == "/api/mark" and method == "POST":
         data = _read_json(environ)
-        entry = get_entry(data.get("id"))
+        rid = data.get("id")
+        if _is_zv_id(rid):
+            try:
+                mark = int(data.get("mark"))
+            except Exception:
+                mark = -1
+            if mark not in (0, 1, 2):
+                return _json(start_response, "400 Bad Request",
+                             {"ok": False, "message": "标记值无效。"})
+            zid = rid[3:]
+            _zip_ensure(zid, (data.get("title") or "")[:200])
+            now = time.time()
+            with _db() as conn:
+                if mark == 2:
+                    conn.execute(
+                        "UPDATE zip_state SET mark = 2, mark_at = ?, "
+                        "seen_at = CASE WHEN seen_at IS NULL OR "
+                        "seen_at = 0 THEN ? ELSE seen_at END "
+                        "WHERE zid = ?",
+                        (now, now, zid))
+                else:
+                    conn.execute(
+                        "UPDATE zip_state SET mark = ?, mark_at = ? "
+                        "WHERE zid = ?",
+                        (mark, now if mark else 0, zid))
+            if mark == 1:
+                threading.Thread(target=_fav_build, daemon=True).start()
+            return _json(start_response, "200 OK",
+                         {"ok": True, "mark": mark})
+        if _is_pn_id(rid):
+            try:
+                mark = int(data.get("mark"))
+            except Exception:
+                mark = -1
+            if mark not in (0, 1, 2):
+                return _json(start_response, "400 Bad Request",
+                             {"ok": False, "message": "标记值无效。"})
+            bid = rid[3:]
+            _playnow_ensure(bid, (data.get("title") or "")[:200])
+            now = time.time()
+            with _db() as conn:
+                if mark == 2:
+                    conn.execute(
+                        "UPDATE playnow_state SET mark = 2, mark_at = ?, "
+                        "seen_at = CASE WHEN seen_at IS NULL OR "
+                        "seen_at = 0 THEN ? ELSE seen_at END "
+                        "WHERE bid = ?",
+                        (now, now, bid))
+                else:
+                    conn.execute(
+                        "UPDATE playnow_state SET mark = ?, mark_at = ? "
+                        "WHERE bid = ?",
+                        (mark, now if mark else 0, bid))
+            _sync_playnow_export()
+            return _json(start_response, "200 OK",
+                         {"ok": True, "mark": mark})
+        entry = get_entry(rid)
         if entry is None:
             return _json(start_response, "404 Not Found",
                          {"ok": False, "message": "视频不存在。"})
@@ -9558,7 +16465,25 @@ def application(environ, start_response):
 
     if path == "/api/progress" and method == "POST":
         data = _read_json(environ)
-        entry = get_entry(data.get("id"))
+        rid = data.get("id")
+        if _is_zv_id(rid):
+            zid = rid[3:]
+            _zip_ensure(zid, (data.get("title") or "")[:200])
+            with _db() as conn:
+                conn.execute(
+                    "UPDATE zip_state SET play_pos = ? WHERE zid = ?",
+                    (float(data.get("pos") or 0), zid))
+            return _json(start_response, "200 OK", {"ok": True})
+        if _is_pn_id(rid):
+            bid = rid[3:]
+            _playnow_ensure(bid, (data.get("title") or "")[:200])
+            with _db() as conn:
+                conn.execute(
+                    "UPDATE playnow_state SET play_pos = ? WHERE bid = ?",
+                    (float(data.get("pos") or 0), bid))
+            _sync_playnow_export()
+            return _json(start_response, "200 OK", {"ok": True})
+        entry = get_entry(rid)
         if entry is not None:
             with _db() as conn:
                 conn.execute("UPDATE entries SET play_pos = ? WHERE id = ?",
@@ -9815,6 +16740,21 @@ def application(environ, start_response):
                 (note, time.time(), row["id"]))
         return _json(start_response, "200 OK", {"ok": True})
 
+    if path == "/api/upload-script" and method == "GET":
+        try:
+            with open(os.path.join(
+                    os.path.dirname(os.path.abspath(__file__)),
+                    "upload_script.py"), "rb") as fh:
+                body = fh.read()
+        except OSError:
+            return _json(start_response, "404 Not Found", {"ok": False})
+        start_response("200 OK", [
+            ("Content-Type", "text/x-python; charset=utf-8"),
+            ("Content-Disposition",
+             'attachment; filename="vidlib_upload.py"'),
+            ("Content-Length", str(len(body)))])
+        return [body]
+
     if path == "/api/uploads/check" and method == "POST":
         data = _read_json(environ)
         if isinstance(data, dict) and isinstance(
@@ -10015,6 +16955,13 @@ def application(environ, start_response):
         _save_creds(creds)
         return _json(start_response, "200 OK",
                      {"ok": True, "url": _ext_import_url()})
+
+    if path == "/api/admin/upload-token" and method == "POST":
+        creds = _load_creds()
+        creds["upload_token"] = secrets.token_urlsafe(24)
+        _save_creds(creds)
+        return _json(start_response, "200 OK",
+                     {"ok": True, "token": _upload_token()})
 
     if path == "/api/admin/novel/title-len" and method == "POST":
         data = _read_json(environ)
