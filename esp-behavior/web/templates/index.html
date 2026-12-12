@@ -1,0 +1,957 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>ESP 家庭两层行为分析看板</title>
+<style>
+  :root {
+    --bg: #F8FAFC; --card: #FFFFFF; --text: #0F172A; --muted: #64748B;
+    --border: #E2E8F0; --blue: #0284C7; --amber: #D97706; --green: #059669;
+    --red: #DC2626; --purple: #7C3AED; --slate: #334155;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif; background: var(--bg); color: var(--text); line-height: 1.5; }
+  header { background: #0F172A; color: #F8FAFC; padding: 20px 28px; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; }
+  header h1 { margin: 0; font-size: 20px; font-weight: 700; }
+  header .sub { font-size: 12.5px; color: #94A3B8; margin-top: 3px; }
+  .wrap { max-width: 1360px; margin: 0 auto; padding: 20px 20px 44px; }
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 12px; margin-bottom: 18px; }
+  .kpi { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
+  .kpi .lbl { font-size: 12px; color: var(--muted); }
+  .kpi .val { font-size: 22px; font-weight: 700; margin-top: 2px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 18px 20px; margin-bottom: 18px; }
+  .head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 12px; }
+  .head h2 { margin: 0; font-size: 15.5px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  button, select, input { font-size: 13px; padding: 6px 11px; border-radius: 7px; border: 1px solid var(--border); background: #FFF; color: var(--text); cursor: pointer; }
+  button.primary { background: #0F172A; color: #FFF; border-color: #0F172A; }
+  button.ghost { background: #F8FAFC; }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  canvas { width: 100%; height: 290px; display: block; border: 1px solid var(--border); border-radius: 8px; background: #FFF; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 920px) { .grid2 { grid-template-columns: 1fr; } }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { padding: 7px 8px; border-bottom: 1px solid var(--border); text-align: left; }
+  th { background: #F8FAFC; color: #475569; position: sticky; top: 0; }
+  .tbl-wrap { max-height: 360px; overflow: auto; border: 1px solid var(--border); border-radius: 8px; }
+  .tag { display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 600; }
+  .t-wake { background: #FEF3C7; color: #92400E; }
+  .t-sleep { background: #E0E7FF; color: #3730A3; }
+  .t-day { background: #DCFCE7; color: #166534; }
+  .t-eve { background: #DBEAFE; color: #1E40AF; }
+  .t-away { background: #F1F5F9; color: #475569; }
+  .t-therm { background: #FEE2E2; color: #991B1B; }
+  .l1-hi { background: #FEF9C3 !important; }
+  .fb-btn { padding: 2px 7px; font-size: 11px; margin-right: 4px; }
+  .fb-ok { background: #DCFCE7; border-color: #86EFAC; color: #166534; }
+  .fb-bad { background: #FEE2E2; border-color: #FCA5A5; color: #991B1B; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; }
+  .note { font-size: 12px; color: var(--muted); margin-top: 6px; }
+.help-box{background:#EFF6FF;border:1px solid #BFDBFE;border-radius:10px;padding:12px 16px;margin-bottom:16px;font-size:13px;color:#1E3A8A}
+.help-box summary{cursor:pointer;font-weight:600;list-style:none;display:flex;align-items:center;justify-content:space-between}
+.help-box summary::-webkit-details-marker{display:none}
+.help-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px;margin-top:10px;padding-top:10px;border-top:1px solid #BFDBFE;color:#1E293B}
+.help-grid h4{margin:0 0 4px;font-size:13px;color:#0F172A}
+.help-grid p,.help-grid ul{margin:0;font-size:12.5px;color:#334155}
+.help-grid ul{padding-left:16px}
+.kpi.clickable{cursor:pointer}
+.kpi.clickable:hover{border-color:var(--blue);box-shadow:0 2px 6px rgba(2,132,199,0.1)}
+.kpi.active{border-color:#0F172A;background:#F8FAFC;box-shadow:0 0 0 1px #0F172A}
+.kpisub{font-size:11px;color:var(--muted);margin-top:2px}
+.pager{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-top:10px;font-size:12.5px;color:var(--muted)}
+tbody tr:hover{background:#F8FAFC}
+.stat-bar{display:flex;flex-wrap:wrap;gap:16px;font-size:12.5px;color:#334155;background:#F8FAFC;border:1px solid var(--border);border-radius:8px;padding:8px 12px;margin-bottom:10px}
+.stat-bar b{color:#0F172A}
+#behavior-trend-canvas{height:270px;cursor:crosshair}
+.behavior-range-btn.active{background:#0284C7;color:#FFF;border-color:#0284C7}
+.tooltip{position:fixed;pointer-events:none;background:rgba(15,23,42,0.94);color:#F8FAFC;padding:8px 11px;border-radius:8px;font-size:12px;line-height:1.5;display:none;z-index:999;max-width:280px;box-shadow:0 4px 12px rgba(0,0,0,0.2)}
+.rangebar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:12px}
+.range-btn{font-size:13px;padding:6px 12px;border-radius:999px;border:1px solid var(--border);background:#FFF;color:var(--text);cursor:pointer}
+.range-btn.active{background:#0F172A;color:#FFF;border-color:#0F172A}
+.trend-wrap{position:relative}
+.trend-tip{position:absolute;display:none;background:#0F172A;color:#FFF;font-size:12px;padding:6px 9px;border-radius:7px;pointer-events:none;white-space:pre-line;z-index:5}
+.trend-note{font-size:12px;color:var(--muted);margin-top:6px}
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>ESP 家庭两层行为分析看板（L1 物理原语 → L2 上下文行为）</h1>
+    <div class="sub" id="sync-meta">加载中…</div>
+  </div>
+  <div class="controls">
+    <button class="primary" id="btn-sync">增量同步接口数据</button>
+    <button class="ghost" id="btn-l2">仅重跑 L2 规则</button>
+  </div>
+</header>
+
+<div class="wrap">
+  <details class="help-box">
+    <summary><span>说明与指标口径（点击展开 / 收起）</span><span style="font-size:12px;font-weight:400">L1 物理原语 → L2 上下文行为</span></summary>
+    <div class="help-grid">
+      <div>
+        <h4>1. 为什么分两层？</h4>
+        <p><b>Layer 1（物理原语）</b>只看 62 秒温光波形本身，提取“亮度骤升/骤降/缓变/暗态平台/温度陡变”，不做语义猜测；<b>Layer 2（行为归因）</b>结合时段、前置暗态时长与温光联动，把同样表现的“光照骤升”分别归类为早晨起床、午后有人进入或傍晚开灯。</p>
+      </div>
+      <div>
+        <h4>2. 关键字段含义</h4>
+        <ul>
+          <li><b>dark_floor</b>：近 7 天深夜 01:00–05:00 的低分位亮度，用于自适应跨月传感器基线漂移。</li>
+          <li><b>post_std</b>：跳变后 10 分钟亮度标准差；人工开关灯通常 &lt;1.5，午后云层波动通常 &gt;3.0。</li>
+          <li><b>confidence</b>：规则置信度（0–1），结合幅度、平台平稳度与前置暗态综合打分。</li>
+        </ul>
+      </div>
+      <div>
+        <h4>3. 推荐用法</h4>
+        <ul>
+          <li>点上方任意行为卡片或下拉框 → 在<b>每日变化趋势图</b>看长期作息漂移与异常日。</li>
+          <li>点击趋势图上的任意散点（或分页明细行）→ 自动跳转到下方<b>单日分钟波形</b>。</li>
+          <li>点击单日 L2 行为行 → 右侧高亮对应的 L1 物理原语，并可点“准 / 误”记录抽检反馈。</li>
+        </ul>
+      </div>
+    </div>
+  </details>
+
+  <div class="kpis" id="kpi-row"></div>
+
+  <div class="card">
+    <div class="head">
+      <h2>时间段筛选与趋势</h2>
+      <div class="controls">
+        <select id="metric-select">
+          <option value="both">L1 + L2 对比</option>
+          <option value="l1">L1 事件总数</option>
+          <option value="l2">L2 行为总数</option>
+          <option value="temp_mean">平均温度</option>
+          <option value="bright_mean">平均亮度</option>
+          <option value="coverage">数据覆盖率</option>
+        </select>
+      </div>
+    </div>
+    <div class="rangebar">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="flex:none"><rect x="3" y="4" width="18" height="18" rx="2"></rect><line x1="16" y1="2" x2="16" y2="6"></line><line x1="8" y1="2" x2="8" y2="6"></line><line x1="3" y1="10" x2="21" y2="10"></line></svg>
+      <button class="range-btn" data-range="24h">24小时</button>
+      <button class="range-btn" data-range="7d">7天</button>
+      <button class="range-btn active" data-range="30d">30天</button>
+      <button class="range-btn" data-range="90d">90天</button>
+      <button class="range-btn" data-range="all">全部</button>
+      <input type="date" id="custom-from" />
+      <span class="note" style="margin:0">至</span>
+      <input type="date" id="custom-to" />
+      <button class="primary" id="btn-custom">应用</button>
+    </div>
+    <div class="trend-wrap">
+      <canvas id="trend-canvas" width="1280" height="300"></canvas>
+      <div class="trend-tip" id="trend-tip"></div>
+    </div>
+    <div class="trend-note" id="trend-note">加载趋势中…</div>
+    <div class="note">区间终点为数据最新日期；24小时档按小时统计当日 L1 / L2 数量；其余档按日统计，自定义跨度超过 120 天按周汇总；悬停折线可看当日数值。</div>
+  </div>
+
+
+  <div class="card">
+    <div class="head">
+      <h2 id="btrend-title">行为每日变化与波动趋势</h2>
+      <div class="controls">
+        <select id="btrend-type">
+          <option value="SLEEP_LIGHTS_OFF">夜间关灯入睡 (SLEEP_LIGHTS_OFF)</option>
+          <option value="EVENING_LIGHTS_ON">傍晚/夜间开灯 (EVENING_LIGHTS_ON)</option>
+          <option value="WAKE_UP">早晨起床阶跃 (WAKE_UP)</option>
+          <option value="DAYTIME_ACTIVITY">午后有人/开灯 (DAYTIME_ACTIVITY)</option>
+          <option value="LIKELY_AWAY_DAY">疑似离家日 (LIKELY_AWAY_DAY)</option>
+          <option value="THERMAL_EVENT">显著温变 (THERMAL_EVENT)</option>
+        </select>
+        <button class="behavior-range-btn" data-brange="30">近 30 天</button>
+        <button class="behavior-range-btn" data-brange="90">近 90 天</button>
+        <button class="behavior-range-btn" data-brange="2026">2026</button>
+        <button class="behavior-range-btn" data-brange="2025">2025</button>
+        <button class="behavior-range-btn" data-brange="2024">2024</button>
+        <button class="behavior-range-btn active" data-brange="all">全部</button>
+      </div>
+    </div>
+    <div class="stat-bar" id="btrend-stats">加载趋势中…</div>
+    <canvas id="behavior-trend-canvas" width="1280" height="270"></canvas>
+    <div class="note" id="btrend-note">提示：悬停查看当日精确时刻，点击任意散点直接跳转下方单日波形。</div>
+  </div>
+
+  <div class="card" id="day-card">
+    <div class="head">
+      <h2>单日分钟级波形与 L1 / L2 标注叠加</h2>
+      <div class="controls">
+        <button id="prev-day">← 前一天</button>
+        <input type="date" id="day-picker" />
+        <button id="next-day">后一天 →</button>
+        <span class="note" id="day-ctx" style="margin:0"></span>
+      </div>
+    </div>
+    <canvas id="day-canvas" width="1280" height="290"></canvas>
+    <div class="note">蓝线：亮度 (%) · 红线：温度 (°C) · 虚线：当日动态暗态基线 dark_floor · 顶部竖标：L2 归因行为（点击右侧 L2 行可高亮对应 L1 原语）</div>
+  </div>
+
+  <div class="grid2">
+    <div class="card">
+      <div class="head"><h2>Layer 2：当日具体行为（带规则溯源与人工抽检）</h2></div>
+      <div class="tbl-wrap">
+        <table id="l2-table">
+          <thead><tr><th>时间</th><th>行为 / 细分</th><th>置信度</th><th>溯源 L1</th><th>抽检</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="head"><h2>Layer 1：当日物理信号原语（无语义）</h2></div>
+      <div class="tbl-wrap">
+        <table id="l1-table">
+          <thead><tr><th>时间</th><th>原语</th><th>前→后</th><th>持续增量</th><th>post_std</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="head">
+      <h2>全量行为检索（点击任意行跳转对应日期波形）</h2>
+      <div class="controls">
+        <select id="btype-filter">
+          <option value="">全部行为</option>
+          <option value="WAKE_UP">WAKE_UP（起床）</option>
+          <option value="SLEEP_LIGHTS_OFF">SLEEP_LIGHTS_OFF（入睡）</option>
+          <option value="DAYTIME_ACTIVITY">DAYTIME_ACTIVITY（午后有人/开灯）</option>
+          <option value="EVENING_LIGHTS_ON">EVENING_LIGHTS_ON（傍晚开灯）</option>
+          <option value="LIKELY_AWAY_DAY">LIKELY_AWAY_DAY（疑似离家）</option>
+          <option value="THERMAL_EVENT">THERMAL_EVENT（显著温变）</option>
+        </select>
+        <button id="btn-filter">筛选</button>
+        <button class="ghost" id="btn-clear-filter">清除筛选</button>
+        <input type="date" id="flt-from" title="起始日期" />
+        <span style="color:#94A3B8">至</span>
+        <input type="date" id="flt-to" title="结束日期" />
+        <select id="flt-fb">
+          <option value="">全部抽检状态</option>
+          <option value="unreviewed">仅未抽检</option>
+          <option value="correct">已标“准”</option>
+          <option value="wrong">已标“误”</option>
+        </select>
+        <select id="flt-size">
+          <option value="20">20 条/页</option>
+          <option value="30" selected>30 条/页</option>
+          <option value="50">50 条/页</option>
+        </select>
+      </div>
+    </div>
+    <div class="note" id="filter-note" style="margin:0 0 10px">显示全部行为（当前时间段内）。</div>
+    <div class="tbl-wrap">
+      <table id="all-table">
+        <thead><tr><th>日期</th><th>时刻</th><th>行为类型</th><th>细分说明</th><th>置信度</th><th>抽检状态</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <div class="pager">
+      <span id="pager-info">共 0 条</span>
+      <div class="controls">
+        <button id="pg-first">首页</button>
+        <button id="pg-prev">上一页</button>
+        <span id="pg-num">1 / 1</span>
+        <button id="pg-next">下一页</button>
+        <button id="pg-last">末页</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+let currentDay = null;
+let highlightedL1 = new Set();
+let dayDataCache = null;
+let latestDate = "";
+
+const TAG_CLASS = {
+  WAKE_UP: "t-wake", SLEEP_LIGHTS_OFF: "t-sleep", DAYTIME_ACTIVITY: "t-day",
+  EVENING_LIGHTS_ON: "t-eve", LIKELY_AWAY_DAY: "t-away", THERMAL_EVENT: "t-therm"
+};
+const LABELS = {
+  SLEEP_LIGHTS_OFF: "夜间入睡", WAKE_UP: "早晨起床", DAYTIME_ACTIVITY: "午后活动",
+  EVENING_LIGHTS_ON: "傍晚开灯", LIKELY_AWAY_DAY: "疑似离家", THERMAL_EVENT: "显著温变"
+};
+const BCOLORS = {
+  WAKE_UP: "#D97706", SLEEP_LIGHTS_OFF: "#4F46E5", DAYTIME_ACTIVITY: "#059669",
+  EVENING_LIGHTS_ON: "#0284C7", LIKELY_AWAY_DAY: "#475569", THERMAL_EVENT: "#DC2626"
+};
+
+function badge(t) { return `<span class="tag ${TAG_CLASS[t] || 't-away'}">${t}</span>`; }
+
+async function loadOverview() {
+  const res = await fetch("api/overview?" + trendParams());
+  const d = await res.json();
+  const s = d.sync_state || {};
+  latestDate = d.days.max_d || "";
+  $("sync-meta").textContent = `覆盖 ${d.days.min_d || "-"} 至 ${d.days.max_d || "-"}（${d.days.cnt || 0} 天）· 最新数据 ${s.last_processed_ts || "-"} · L1 ${s.l1_version || "-"} / L2 ${s.l2_version || "-"} · 抽检 ${d.feedback_count} 条`;
+  if (d.days.min_d) { $("custom-from").min = d.days.min_d; $("custom-to").min = d.days.min_d; }
+  if (d.days.max_d) { $("custom-from").max = d.days.max_d; $("custom-to").max = d.days.max_d; }
+
+  const l2Map = {};
+  (d.l2_counts || []).forEach(x => l2Map[x.behavior_type] = x);
+  const cards = [
+    { key: "", lbl: "已分析天数", val: d.days.cnt || 0, sub: `${d.days.min_d || ""} 起` },
+    { key: "SLEEP_LIGHTS_OFF", lbl: "夜间关灯入睡", val: l2Map.SLEEP_LIGHTS_OFF?.cnt || 0, sub: `均置信 ${l2Map.SLEEP_LIGHTS_OFF?.avg_conf ?? "-"}` },
+    { key: "EVENING_LIGHTS_ON", lbl: "傍晚/夜间开灯", val: l2Map.EVENING_LIGHTS_ON?.cnt || 0, sub: `均置信 ${l2Map.EVENING_LIGHTS_ON?.avg_conf ?? "-"}` },
+    { key: "WAKE_UP", lbl: "早晨起床阶跃", val: l2Map.WAKE_UP?.cnt || 0, sub: `均置信 ${l2Map.WAKE_UP?.avg_conf ?? "-"}` },
+    { key: "DAYTIME_ACTIVITY", lbl: "午后有人/开灯", val: l2Map.DAYTIME_ACTIVITY?.cnt || 0, sub: `均置信 ${l2Map.DAYTIME_ACTIVITY?.avg_conf ?? "-"}` },
+    { key: "LIKELY_AWAY_DAY", lbl: "疑似离家日", val: l2Map.LIKELY_AWAY_DAY?.cnt || 0, sub: `均置信 ${l2Map.LIKELY_AWAY_DAY?.avg_conf ?? "-"}` },
+    { key: "THERMAL_EVENT", lbl: "显著温变", val: l2Map.THERMAL_EVENT?.cnt || 0, sub: `均置信 ${l2Map.THERMAL_EVENT?.avg_conf ?? "-"}` },
+  ];
+  $("kpi-row").innerHTML = cards.map(c => `
+    <div class="kpi ${c.key ? "clickable" : ""} ${c.key && c.key === btrendType ? "active" : ""}" data-type="${c.key}">
+      <div class="lbl">${c.lbl}</div>
+      <div class="val">${c.val}</div>
+      <div class="sub kpisub">${c.sub}</div>
+    </div>
+  `).join("");
+  $("kpi-row").querySelectorAll(".kpi.clickable").forEach(el => {
+    el.onclick = () => selectBehavior(el.dataset.type);
+  });
+
+  if (!currentDay && d.days.max_d) {
+    currentDay = d.days.max_d;
+    $("day-picker").value = currentDay;
+    loadDay(currentDay);
+  }
+}
+
+async function loadDay(dateStr) {
+  currentDay = dateStr;
+  $("day-picker").value = dateStr;
+  highlightedL1.clear();
+  const res = await fetch(`api/day/${dateStr}`);
+  const d = await res.json();
+  dayDataCache = d;
+  const c = d.context;
+  $("day-ctx").textContent = c
+    ? `覆盖率 ${c.coverage_pct}% · 暗态基线 ${c.dark_floor_pct}% · 均温 ${c.temp_mean_c ?? "-"}°C`
+    : "当日无数据";
+
+  drawDayChart(d);
+  renderDayTables(d);
+}
+
+function drawDayChart(d, hoverHour) {
+  const cv = $("day-canvas");
+  const ctx = cv.getContext("2d");
+  const W = cv.width, H = cv.height;
+  ctx.clearRect(0, 0, W, H);
+  const pad = { l: 48, r: 48, t: 28, b: 28 };
+  const pw = W - pad.l - pad.r, ph = H - pad.t - pad.b;
+
+  // Grid & x-axis (0..24h)
+  ctx.strokeStyle = "#E2E8F0"; ctx.lineWidth = 1;
+  ctx.font = "11px sans-serif"; ctx.fillStyle = "#64748B";
+  for (let h = 0; h <= 24; h += 3) {
+    const x = pad.l + (h / 24) * pw;
+    ctx.beginPath(); ctx.moveTo(x, pad.t); ctx.lineTo(x, pad.t + ph); ctx.stroke();
+    ctx.fillText(`${String(h).padStart(2, "0")}:00`, x - 14, H - 8);
+  }
+  for (let b = 0; b <= 100; b += 25) {
+    const y = pad.t + ph - (b / 100) * ph;
+    ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(pad.l + pw, y); ctx.stroke();
+    ctx.fillText(`${b}%`, 8, y + 4);
+  }
+
+  // Dynamic dark floor dashed line
+  if (d.context && d.context.dark_floor_pct != null) {
+    const fy = pad.t + ph - (d.context.dark_floor_pct / 100) * ph;
+    ctx.save(); ctx.setLineDash([5, 4]); ctx.strokeStyle = "#94A3B8";
+    ctx.beginPath(); ctx.moveTo(pad.l, fy); ctx.lineTo(pad.l + pw, fy); ctx.stroke();
+    ctx.restore();
+  }
+
+  const pts = d.series || [];
+  if (!pts.length) return;
+
+  // Brightness line
+  ctx.strokeStyle = "#0284C7"; ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  let started = false;
+  for (const p of pts) {
+    if (p.b == null) { started = false; continue; }
+    const x = pad.l + (p.h / 24) * pw;
+    const y = pad.t + ph - (Math.max(0, Math.min(100, p.b)) / 100) * ph;
+    if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
+  }
+  ctx.stroke();
+
+  // Temperature line (right axis)
+  const temps = pts.map(p => p.t).filter(v => v != null);
+  if (temps.length) {
+    const tmin = Math.floor(Math.min(...temps) - 1);
+    const tmax = Math.ceil(Math.max(...temps) + 1);
+    const trng = Math.max(2, tmax - tmin);
+    ctx.fillStyle = "#DC2626";
+    ctx.fillText(`${tmax}°C`, W - 40, pad.t + 8);
+    ctx.fillText(`${tmin}°C`, W - 40, pad.t + ph);
+    ctx.strokeStyle = "rgba(220,38,38,0.72)"; ctx.lineWidth = 1.4;
+    ctx.beginPath(); started = false;
+    for (const p of pts) {
+      if (p.t == null) { started = false; continue; }
+      const x = pad.l + (p.h / 24) * pw;
+      const y = pad.t + ph - ((p.t - tmin) / trng) * ph;
+      if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+  }
+
+  // L2 behavior markers
+  const colors = { WAKE_UP: "#D97706", SLEEP_LIGHTS_OFF: "#4F46E5", DAYTIME_ACTIVITY: "#059669", EVENING_LIGHTS_ON: "#0284C7", THERMAL_EVENT: "#DC2626" };
+  (d.l2_behaviors || []).forEach((b, idx) => {
+    if (b.behavior_type === "LIKELY_AWAY_DAY") return;
+    const m = b.ts_start.slice(11, 19).split(":").map(Number);
+    const h = m[0] + m[1] / 60 + m[2] / 3600;
+    const x = pad.l + (h / 24) * pw;
+    const col = colors[b.behavior_type] || "#334155";
+    ctx.save(); ctx.strokeStyle = col; ctx.lineWidth = 1.8; ctx.setLineDash([3, 3]);
+    ctx.beginPath(); ctx.moveTo(x, pad.t); ctx.lineTo(x, pad.t + ph); ctx.stroke();
+    ctx.restore();
+    ctx.fillStyle = col; ctx.font = "bold 11px sans-serif";
+    const lbl = LABELS[b.behavior_type] || b.behavior_type;
+    ctx.fillText(lbl, Math.min(W - 96, x + 3), pad.t + 12 + (idx % 4) * 14);
+  });
+
+  if (hoverHour != null) {
+    const hx = pad.l + (hoverHour / 24) * pw;
+    ctx.save(); ctx.strokeStyle = "#0F172A"; ctx.lineWidth = 1; ctx.setLineDash([2, 2]);
+    ctx.beginPath(); ctx.moveTo(hx, pad.t); ctx.lineTo(hx, pad.t + ph); ctx.stroke();
+    ctx.restore();
+  }
+}
+
+function renderDayTables(d) {
+  const l2Body = $("l2-table").querySelector("tbody");
+  l2Body.innerHTML = (d.l2_behaviors || []).map(b => {
+    const fb = b.feedback_verdict ? `<span class="tag">${b.feedback_verdict}</span>` : "";
+    return `<tr data-src='${JSON.stringify(b.source_event_ids)}' style="cursor:pointer">
+      <td class="mono">${b.ts_start.slice(11, 16)}</td>
+      <td>${badge(b.behavior_type)}<div class="note" style="margin:2px 0 0">${b.sub_label}</div></td>
+      <td>${b.confidence}</td>
+      <td class="mono">${b.source_event_ids.length} 条</td>
+      <td>
+        <button class="fb-btn fb-ok" onclick="event.stopPropagation();sendFb('${b.behavior_id}','${b.date}','correct')">准</button>
+        <button class="fb-btn fb-bad" onclick="event.stopPropagation();sendFb('${b.behavior_id}','${b.date}','wrong')">误</button>
+        ${fb}
+      </td>
+    </tr>`;
+  }).join("") || `<tr><td colspan="5" class="note">当日无 L2 行为记录</td></tr>`;
+
+  l2Body.querySelectorAll("tr[data-src]").forEach(tr => {
+    tr.addEventListener("click", () => {
+      highlightedL1 = new Set(JSON.parse(tr.dataset.src));
+      let firstMatch = null;
+      $("l1-table").querySelectorAll("tbody tr").forEach(r => {
+        const hit = highlightedL1.has(r.dataset.evid);
+        r.classList.toggle("l1-hi", hit);
+        if (hit && !firstMatch) firstMatch = r;
+      });
+      if (firstMatch) firstMatch.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    });
+  });
+
+  const l1Body = $("l1-table").querySelector("tbody");
+  l1Body.innerHTML = (d.l1_events || []).map(e => `
+    <tr data-evid="${e.event_id}">
+      <td class="mono">${e.ts_start.slice(11, 19)}</td>
+      <td class="mono">${e.event_type}</td>
+      <td>${e.pre_val ?? "-"} → ${e.post_val ?? "-"}</td>
+      <td>${e.sustained_delta ?? "-"}</td>
+      <td>${e.post_std ?? "-"}</td>
+    </tr>
+  `).join("") || `<tr><td colspan="5" class="note">当日无 L1 原语</td></tr>`;
+}
+
+async function sendFb(behaviorId, dateStr, verdict) {
+  await fetch("api/feedback", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ behavior_id: behaviorId, date: dateStr, verdict })
+  });
+  loadDay(dateStr);
+  loadOverview();
+}
+
+let behaviorFilter = "";
+
+function goToDay(dateStr) {
+  loadDay(dateStr);
+  const card = $("day-card");
+  if (card) card.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+async function loadBehaviorList(refreshTrend, page) {
+  const t = $("btype-filter").value;
+  behaviorFilter = t;
+  behaviorPage = page || 1;
+  const ff = $("flt-from") ? $("flt-from").value : "";
+  const ft = $("flt-to") ? $("flt-to").value : "";
+  let qs = "";
+  if (t) qs += "type=" + encodeURIComponent(t) + "&";
+  if (ff) qs += "from=" + encodeURIComponent(ff) + "&";
+  if (ft) qs += "to=" + encodeURIComponent(ft) + "&";
+  if (!ff && !ft) qs += trendParams() + "&";
+  const fb = $("flt-fb") ? $("flt-fb").value : "";
+  if (fb) qs += "feedback=" + encodeURIComponent(fb) + "&";
+  qs += "page=" + behaviorPage + "&page_size=" + ($("flt-size") ? $("flt-size").value : 30);
+  const res = await fetch("api/behaviors?" + qs);
+  const d = await res.json();
+  const rows = d.rows || [];
+  behaviorPage = d.page || 1;
+  behaviorTotalPages = d.total_pages || 1;
+  const total = (d.total != null ? d.total : rows.length);
+  const label = t ? `${t}` : "全部行为";
+  $("filter-note").textContent = rows.length
+    ? `已筛选 ${label}：当前时间段内共 ${total} 条（第 ${behaviorPage}/${behaviorTotalPages} 页，每页 ${d.page_size || rows.length} 条）· 趋势图已切换为该行为计数。`
+    : `当前时间段内无 ${label} 记录 · 趋势图已切换为该行为计数（显示为空）。`;
+  $("all-table").querySelector("tbody").innerHTML = rows.map(r => `
+    <tr style="cursor:pointer" onclick="goToDay('${r.date}')">
+      <td class="mono">${r.date}</td>
+      <td class="mono">${r.ts_start.slice(11, 19)}</td>
+      <td>${badge(r.behavior_type)}</td>
+      <td>${r.sub_label}</td>
+      <td>${r.confidence}</td>
+      <td>${r.feedback_verdict || "-"}</td>
+    </tr>
+  `).join("") || `<tr><td colspan="6" class="note">当前时间段内无 ${label} 记录</td></tr>`;
+  const pi = $("pager-info"); if (pi) pi.textContent = `共 ${total} 条记录 · 每页 ${d.page_size || rows.length} 条`;
+  const pn = $("pg-num"); if (pn) pn.textContent = `${behaviorPage} / ${behaviorTotalPages}`;
+  ["pg-first", "pg-prev"].forEach(id => { const b = $(id); if (b) b.disabled = behaviorPage <= 1; });
+  ["pg-next", "pg-last"].forEach(id => { const b = $(id); if (b) b.disabled = behaviorPage >= behaviorTotalPages; });
+  if (refreshTrend) await loadTrend();
+}
+
+function shiftDay(delta) {
+  if (!currentDay) return;
+  const dt = new Date(currentDay + "T00:00:00");
+  dt.setDate(dt.getDate() + delta);
+  loadDay(dt.toISOString().slice(0, 10));
+}
+
+$("prev-day").onclick = () => shiftDay(-1);
+$("next-day").onclick = () => shiftDay(1);
+$("day-picker").onchange = e => e.target.value && loadDay(e.target.value);
+$("btn-filter").onclick = () => loadBehaviorList(true, 1);
+$("btn-clear-filter").onclick = () => {
+  $("btype-filter").value = "";
+  if ($("flt-from")) $("flt-from").value = "";
+  if ($("flt-to")) $("flt-to").value = "";
+  if ($("flt-fb")) $("flt-fb").value = "";
+  loadBehaviorList(true, 1);
+};
+$("flt-size").onchange = () => loadBehaviorList(false, 1);
+$("flt-fb").onchange = () => loadBehaviorList(false, 1);
+$("pg-first").onclick = () => loadBehaviorList(false, 1);
+$("pg-prev").onclick = () => behaviorPage > 1 && loadBehaviorList(false, behaviorPage - 1);
+$("pg-next").onclick = () => behaviorPage < behaviorTotalPages && loadBehaviorList(false, behaviorPage + 1);
+$("pg-last").onclick = () => loadBehaviorList(false, behaviorTotalPages);
+
+$("btn-sync").onclick = async () => {
+  $("btn-sync").disabled = true; $("btn-sync").textContent = "同步中…";
+  try {
+    const res = await fetch("api/sync", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    const d = await res.json();
+    alert(d.ok ? `同步完成：${JSON.stringify(d.result)}` : `失败：${d.error}`);
+    await loadOverview(); await loadBehaviorList(); if (currentDay) await loadDay(currentDay);
+  } finally { $("btn-sync").disabled = false; $("btn-sync").textContent = "增量同步接口数据"; }
+};
+
+$("btn-l2").onclick = async () => {
+  $("btn-l2").disabled = true; $("btn-l2").textContent = "重跑中…";
+  try {
+    const res = await fetch("api/sync", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ l2_only: true }) });
+    const d = await res.json();
+    alert(d.ok ? `L2 重跑完成：${JSON.stringify(d.result)}` : `失败：${d.error}`);
+    await loadOverview(); await loadBehaviorList(); if (currentDay) await loadDay(currentDay);
+  } finally { $("btn-l2").disabled = false; $("btn-l2").textContent = "仅重跑 L2 规则"; }
+};
+
+
+let trendRange = "30d";
+let trendMetric = "both";
+let trendPoints = [];
+
+const METRICS = {
+  l1: { key: "l1", label: "L1 事件", color: "#0284C7" },
+  l2: { key: "l2", label: "L2 行为", color: "#D97706" },
+  temp_mean: { key: "temp_mean", label: "平均温度", color: "#DC2626" },
+  bright_mean: { key: "bright_mean", label: "平均亮度", color: "#059669" },
+  coverage: { key: "coverage", label: "覆盖率", color: "#7C3AED" }
+};
+
+function trendParams() {
+  if (trendRange === "custom") {
+    const f = $("custom-from").value, t = $("custom-to").value;
+    if (f && t) return "range=custom&from=" + encodeURIComponent(f) + "&to=" + encodeURIComponent(t);
+    return "range=30d";
+  }
+  return "range=" + trendRange;
+}
+
+function fmtNum(v) { return v >= 100 ? String(Math.round(v)) : v.toFixed(1); }
+
+async function loadTrend() {
+  let q = trendParams();
+  if (behaviorFilter) q += "&type=" + encodeURIComponent(behaviorFilter);
+  const res = await fetch("api/series?" + q);
+  const d = await res.json();
+  trendPoints = d.points || [];
+  const t = d.totals || {};
+  let note = "区间 " + (d.from || "-") + " 至 " + (d.to || "-") + "（" + (d.points || []).length + " 个数据点，"
+    + (d.bucket === "hour" ? "按小时" : d.bucket === "week" ? "按周" : "按日") + "）· L1 共 "
+    + (t.l1 || 0) + " · L2 共 " + (t.l2 || 0) + " · 日均 L1 " + (t.l1_per_day ?? "-") + " · 日均 L2 " + (t.l2_per_day ?? "-");
+  if (behaviorFilter) {
+    note += (t.filtered
+      ? ` · 筛选 ${behaviorFilter} 共 ${t.filtered} 条（紫色折线）`
+      : ` · 筛选 ${behaviorFilter} 在该时间段内无记录`);
+  }
+  $("trend-note").textContent = note;
+  drawTrend();
+}
+
+function drawTrend() {
+  const cv = $("trend-canvas");
+  const ctx = cv.getContext("2d");
+  const W = cv.width, H = cv.height;
+  ctx.clearRect(0, 0, W, H);
+  const pts = trendPoints;
+  const pad = { l: 56, r: 16, t: 30, b: 30 };
+  const pw = W - pad.l - pad.r, ph = H - pad.t - pad.b;
+  ctx.font = "11px sans-serif";
+  if (!pts.length) {
+    ctx.fillStyle = "#64748B";
+    ctx.fillText("该时间段暂无数据", pad.l + 10, pad.t + 30);
+    return;
+  }
+  const series = trendMetric === "both" ? [METRICS.l1, METRICS.l2] : [METRICS[trendMetric]];
+  if (behaviorFilter) series.push({ key: "filtered", label: behaviorFilter + "（筛选）", color: "#7C3AED" });
+  let vmax = 0;
+  series.forEach(m => pts.forEach(p => { const v = p[m.key]; if (v != null && v > vmax) vmax = v; }));
+  const anyData = vmax > 0;
+  if (vmax <= 0) vmax = 1;
+  vmax = vmax * 1.1;
+  ctx.strokeStyle = "#E2E8F0"; ctx.lineWidth = 1; ctx.fillStyle = "#64748B";
+  for (let i = 0; i <= 4; i++) {
+    const v = vmax * i / 4;
+    const y = pad.t + ph - (v / vmax) * ph;
+    ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(pad.l + pw, y); ctx.stroke();
+    ctx.fillText(fmtNum(v), 6, y + 4);
+  }
+  const step = Math.max(1, Math.ceil(pts.length / 8));
+  for (let i = 0; i < pts.length; i += step) {
+    const x = pad.l + (pts.length === 1 ? pw / 2 : (i / (pts.length - 1)) * pw);
+    ctx.fillText(pts[i].label, x - 20, H - 8);
+  }
+  series.forEach(m => {
+    ctx.strokeStyle = m.color; ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    let started = false;
+    pts.forEach((p, i) => {
+      const v = p[m.key];
+      if (v == null) { started = false; return; }
+      const x = pad.l + (pts.length === 1 ? pw / 2 : (i / (pts.length - 1)) * pw);
+      const y = pad.t + ph - (v / vmax) * ph;
+      if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+  });
+  ctx.font = "bold 12px sans-serif";
+  series.forEach((m, i) => {
+    const x = pad.l + i * 150;
+    ctx.fillStyle = m.color;
+    ctx.fillRect(x, 10, 14, 4);
+    ctx.fillStyle = "#0F172A";
+    ctx.fillText(m.label, x + 20, 15);
+  });
+  if (!anyData) {
+    ctx.font = "13px sans-serif"; ctx.fillStyle = "#64748B";
+    ctx.fillText("该时间段暂无数据", pad.l + 10, pad.t + 60);
+  } else if (behaviorFilter && !pts.some(p => (p.filtered || 0) > 0)) {
+    ctx.font = "13px sans-serif"; ctx.fillStyle = "#7C3AED";
+    ctx.fillText(`筛选 ${behaviorFilter} 在该时间段内无记录`, pad.l + 10, pad.t + 60);
+  }
+}
+
+$("trend-canvas").addEventListener("mousemove", e => {
+  const cv = $("trend-canvas");
+  const rect = cv.getBoundingClientRect();
+  const mx = (e.clientX - rect.left) * (cv.width / rect.width);
+  const padL = 56, padR = 16;
+  const pw = cv.width - padL - padR;
+  const pts = trendPoints;
+  if (!pts.length) return;
+  const idx = Math.round(((mx - padL) / pw) * (pts.length - 1));
+  const p = pts[Math.max(0, Math.min(pts.length - 1, idx))];
+  const tip = $("trend-tip");
+  tip.style.display = "block";
+  tip.style.left = Math.min(mx + 12, cv.width - 170) + "px";
+  tip.style.top = "12px";
+  tip.textContent = p.label + "\nL1 事件：" + p.l1 + "\nL2 行为：" + p.l2
+    + (behaviorFilter && p.filtered != null ? "\n" + behaviorFilter + "：" + p.filtered : "")
+    + (p.temp_mean != null ? "\n均温：" + p.temp_mean + "°C" : "")
+    + (p.bright_mean != null ? "\n均亮度：" + p.bright_mean + "%" : "")
+    + (p.coverage != null ? "\n覆盖率：" + p.coverage + "%" : "");
+});
+$("trend-canvas").addEventListener("mouseleave", () => { $("trend-tip").style.display = "none"; });
+
+document.querySelectorAll("[data-range]").forEach(btn => {
+  btn.addEventListener("click", () => {
+    trendRange = btn.dataset.range;
+    document.querySelectorAll("[data-range]").forEach(b => b.classList.toggle("active", b === btn));
+    loadTrend(); loadOverview(); loadBehaviorList();
+  });
+});
+$("btn-custom").onclick = () => {
+  const f = $("custom-from").value, t = $("custom-to").value;
+  if (!f || !t) { alert("请先选择起止日期"); return; }
+  trendRange = "custom";
+  document.querySelectorAll("[data-range]").forEach(b => b.classList.remove("active"));
+  loadTrend(); loadOverview(); loadBehaviorList();
+};
+$("metric-select").onchange = e => { trendMetric = e.target.value; drawTrend(); };
+
+
+// ---- Behavior trend (per-behavior time-of-day, from patch) + day-chart hover ----
+let btrendType = "SLEEP_LIGHTS_OFF";
+let btrendRange = "all";
+let btrendData = null;
+let btrendHitPoints = [];
+let behaviorPage = 1;
+let behaviorTotalPages = 1;
+
+function fmtBHour(h) {
+  const next = h >= 24;
+  const hm = ((h % 24) + 24) % 24;
+  const hh = Math.floor(hm), mm = Math.round((hm - hh) * 60);
+  const fh = mm === 60 ? (hh + 1) % 24 : hh, fm = mm === 60 ? 0 : mm;
+  return `${next ? "次日 " : ""}${String(fh).padStart(2, "0")}:${String(fm).padStart(2, "0")}`;
+}
+function showTip(e, html) {
+  const tip = $("tooltip"); if (!tip) return;
+  tip.innerHTML = html;
+  tip.style.display = "block";
+  tip.style.left = Math.min(window.innerWidth - 290, e.clientX + 14) + "px";
+  tip.style.top = Math.min(window.innerHeight - 110, e.clientY + 14) + "px";
+}
+function hideTip() { const tip = $("tooltip"); if (tip) tip.style.display = "none"; }
+
+function computeRangeDates(rangeKey) {
+  if (!latestDate || rangeKey === "all") return ["", ""];
+  if (/^\d{4}$/.test(rangeKey)) return [`${rangeKey}-01-01`, `${rangeKey}-12-31`];
+  const days = Number(rangeKey);
+  const end = new Date(latestDate + "T00:00:00");
+  const start = new Date(end); start.setDate(start.getDate() - days + 1);
+  return [start.toISOString().slice(0, 10), latestDate];
+}
+
+function selectBehavior(type) {
+  if (!type) return;
+  btrendType = type;
+  const sel = $("btrend-type"); if (sel) sel.value = type;
+  $("btype-filter").value = type;
+  const kpiRow = $("kpi-row");
+  if (kpiRow) kpiRow.querySelectorAll(".kpi.clickable").forEach(el => el.classList.toggle("active", el.dataset.type === type));
+  loadBehaviorTrend();
+  loadBehaviorList(true, 1);
+}
+
+async function loadBehaviorTrend() {
+  const [f, t] = computeRangeDates(btrendRange);
+  const p = new URLSearchParams({ type: btrendType });
+  if (f) p.set("from", f);
+  if (t) p.set("to", t);
+  const res = await fetch("api/behavior-series?" + p.toString());
+  btrendData = await res.json();
+  const meta = btrendData.meta || {};
+  const sum = btrendData.summary || {};
+  $("btrend-title").textContent = `${meta.label || btrendType} · 每日变化与波动趋势`;
+  if (meta.mode === "time") {
+    $("btrend-stats").innerHTML = `
+      <span>命中事件：<b>${sum.count || 0}</b> 条（覆盖 <b>${sum.unique_days || 0}</b> 天）</span>
+      <span>中位时刻：<b>${sum.median_str || "-"}</b></span>
+      <span>25%–75% 波动区间：<b>${sum.p25_str || "-"} ~ ${sum.p75_str || "-"}</b></span>
+      <span>实线：14 点滑动中位线</span>
+    `;
+    $("btrend-note").textContent = "提示：每个点代表当日发生时刻，深色折线为 14 点滑动中位趋势；悬停看详情，点击任意点跳转下方单日波形。";
+  } else {
+    $("btrend-stats").innerHTML = `
+      <span>命中事件：<b>${sum.count || 0}</b> 条（覆盖 <b>${sum.unique_days || 0}</b> 天）</span>
+      <span>按月频次柱状图（悬停查看月度统计）</span>
+    `;
+    $("btrend-note").textContent = "提示：柱高代表该月发生次数，点击柱子可筛选该月明细。";
+  }
+  drawBehaviorTrend(btrendData);
+}
+
+function drawBehaviorTrend(d) {
+  const cv = $("behavior-trend-canvas");
+  const ctx = cv.getContext("2d");
+  const W = cv.width, H = cv.height;
+  ctx.clearRect(0, 0, W, H);
+  btrendHitPoints = [];
+  const pad = { l: 64, r: 24, t: 22, b: 32 };
+  const pw = W - pad.l - pad.r, ph = H - pad.t - pad.b;
+  const col = BCOLORS[d.type] || "#0284C7";
+  if (d.meta.mode === "freq") {
+    const bars = d.monthly || [];
+    if (!bars.length) {
+      ctx.fillStyle = "#64748B"; ctx.font = "14px sans-serif";
+      ctx.fillText("当前筛选范围内暂无数据", W / 2 - 80, H / 2);
+      return;
+    }
+    const maxV = Math.max(1, ...bars.map(b => b.cnt));
+    ctx.strokeStyle = "#E2E8F0"; ctx.fillStyle = "#64748B"; ctx.font = "11px sans-serif";
+    for (let k = 0; k <= 4; k++) {
+      const v = Math.round((maxV / 4) * k);
+      const y = pad.t + ph - (v / maxV) * ph;
+      ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(pad.l + pw, y); ctx.stroke();
+      ctx.fillText(String(v), 14, y + 4);
+    }
+    const bw = pw / bars.length;
+    const stepLbl = Math.max(1, Math.ceil(bars.length / 12));
+    bars.forEach((b, i) => {
+      const h = (b.cnt / maxV) * ph;
+      const x = pad.l + i * bw + Math.max(2, bw * 0.14);
+      const w = Math.max(4, bw * 0.72);
+      const y = pad.t + ph - h;
+      ctx.fillStyle = col;
+      ctx.fillRect(x, y, w, h);
+      btrendHitPoints.push({ kind: "bar", x, y, w, h, ym: b.ym, cnt: b.cnt });
+      if (i % stepLbl === 0) { ctx.fillStyle = "#64748B"; ctx.fillText(b.ym, x, H - 10); }
+    });
+    return;
+  }
+  const pts = d.points || [];
+  if (!pts.length) {
+    ctx.fillStyle = "#64748B"; ctx.font = "14px sans-serif";
+    ctx.fillText("当前筛选范围内暂无数据", W / 2 - 80, H / 2);
+    return;
+  }
+  const datesMs = pts.map(p => new Date(p.d + "T00:00:00").getTime());
+  const minT = Math.min(...datesMs), maxT = Math.max(...datesMs);
+  const spanT = Math.max(86400000, maxT - minT);
+  const hs = pts.map(p => p.h);
+  let yMin = Math.floor(Math.min(...hs) - 0.5);
+  let yMax = Math.ceil(Math.max(...hs) + 0.5);
+  if (yMax - yMin < 2) { yMin -= 1; yMax += 1; }
+  ctx.strokeStyle = "#E2E8F0"; ctx.fillStyle = "#64748B"; ctx.font = "11px sans-serif";
+  const yStep = (yMax - yMin) > 8 ? 2 : 1;
+  for (let h = yMin; h <= yMax; h += yStep) {
+    const y = pad.t + ph - ((h - yMin) / (yMax - yMin)) * ph;
+    ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(pad.l + pw, y); ctx.stroke();
+    ctx.fillText(fmtBHour(h), 6, y + 4);
+  }
+  for (let k = 0; k <= 6; k++) {
+    const tms = minT + (spanT * k) / 6;
+    const x = pad.l + (k / 6) * pw;
+    ctx.beginPath(); ctx.moveTo(x, pad.t); ctx.lineTo(x, pad.t + ph); ctx.stroke();
+    const ds = new Date(tms).toISOString().slice(0, 10);
+    ctx.fillText(ds, Math.min(W - 72, Math.max(pad.l, x - 28)), H - 10);
+  }
+  pts.forEach((p, i) => {
+    const x = pad.l + ((datesMs[i] - minT) / spanT) * pw;
+    const y = pad.t + ph - ((p.h - yMin) / (yMax - yMin)) * ph;
+    ctx.fillStyle = col + "99";
+    ctx.beginPath(); ctx.arc(x, y, 3.6, 0, Math.PI * 2); ctx.fill();
+    btrendHitPoints.push({ kind: "dot", x, y, ...p });
+  });
+  const roll = d.rolling || [];
+  if (roll.length > 1) {
+    ctx.strokeStyle = "#0F172A"; ctx.lineWidth = 2.0;
+    ctx.beginPath();
+    roll.forEach((r, i) => {
+      const tms = new Date(r.d + "T00:00:00").getTime();
+      const x = pad.l + ((tms - minT) / spanT) * pw;
+      const y = pad.t + ph - ((r.h - yMin) / (yMax - yMin)) * ph;
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+  }
+}
+
+function btrendCoords(cv, e) {
+  const rect = cv.getBoundingClientRect();
+  return { x: (e.clientX - rect.left) * (cv.width / rect.width), y: (e.clientY - rect.top) * (cv.height / rect.height) };
+}
+function findBtrendHit(cx, cy) {
+  if (!btrendHitPoints.length) return null;
+  if (btrendHitPoints[0].kind === "bar") {
+    return btrendHitPoints.find(b => cx >= b.x && cx <= b.x + b.w && cy >= b.y && cy <= b.y + b.h) || null;
+  }
+  let best = null, bestDist = 18;
+  for (const p of btrendHitPoints) {
+    const dist = Math.hypot(p.x - cx, p.y - cy);
+    if (dist < bestDist) { bestDist = dist; best = p; }
+  }
+  return best;
+}
+$("behavior-trend-canvas").addEventListener("mousemove", e => {
+  const { x, y } = btrendCoords($("behavior-trend-canvas"), e);
+  const hit = findBtrendHit(x, y);
+  if (!hit) { hideTip(); return; }
+  if (hit.kind === "bar") {
+    showTip(e, `<b>${hit.ym}</b><br/>发生次数：${hit.cnt} 次<br/><span style="color:#94A3B8">点击筛选该月明细</span>`);
+  } else {
+    showTip(e, `<b>${hit.d} ${hit.t}</b><br/>${hit.s}<br/>置信度：${hit.c}<br/><span style="color:#94A3B8">点击查看当日波形</span>`);
+  }
+});
+$("behavior-trend-canvas").addEventListener("mouseleave", hideTip);
+$("behavior-trend-canvas").addEventListener("click", e => {
+  const { x, y } = btrendCoords($("behavior-trend-canvas"), e);
+  const hit = findBtrendHit(x, y);
+  if (!hit) return;
+  if (hit.kind === "bar") {
+    $("flt-from").value = `${hit.ym}-01`;
+    $("flt-to").value = `${hit.ym}-31`;
+    loadBehaviorList(false, 1);
+  } else {
+    loadDay(hit.d);
+    $("day-card").scrollIntoView({ behavior: "smooth" });
+  }
+});
+$("btrend-type").onchange = e => selectBehavior(e.target.value);
+document.querySelectorAll(".behavior-range-btn").forEach(btn => {
+  btn.onclick = () => {
+    btrendRange = btn.dataset.brange;
+    document.querySelectorAll(".behavior-range-btn").forEach(b => b.classList.toggle("active", b === btn));
+    loadBehaviorTrend();
+  };
+});
+
+$("day-canvas").addEventListener("mousemove", e => {
+  if (!dayDataCache || !(dayDataCache.series || []).length) return;
+  const cv = $("day-canvas");
+  const rect = cv.getBoundingClientRect();
+  const x = (e.clientX - rect.left) * (cv.width / rect.width);
+  const padL = 48, padR = 48, pw = cv.width - padL - padR;
+  if (x < padL || x > cv.width - padR) { hideTip(); drawDayChart(dayDataCache, null); return; }
+  const h = ((x - padL) / pw) * 24;
+  const pts = dayDataCache.series;
+  let lo = 0, hi = pts.length - 1;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (pts[mid].h < h) lo = mid + 1; else hi = mid; }
+  const p = pts[lo];
+  drawDayChart(dayDataCache, p.h);
+  const fl = dayDataCache.context?.dark_floor_pct ?? 0;
+  const diffFl = p.b != null ? (p.b - fl).toFixed(1) : "-";
+  showTip(e, `<b>${dayDataCache.date} ${p.ts}</b><br/>亮度：${p.b ?? "-"}%（距暗态基线 +${diffFl}%）<br/>温度：${p.t ?? "-"} °C`);
+});
+$("day-canvas").addEventListener("mouseleave", () => {
+  hideTip();
+  if (dayDataCache) drawDayChart(dayDataCache, null);
+});
+
+loadOverview();
+loadTrend();
+loadBehaviorList();
+loadBehaviorTrend();
+</script>
+<div class="tooltip" id="tooltip"></div>
+</body>
+</html>

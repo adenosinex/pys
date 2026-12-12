@@ -1,0 +1,34 @@
+# Layer 1: 物理信号原语提取参数（纯波形特征，不包含任何人类行为语义）
+version: "l1-v1.0"
+
+dark_floor:
+  night_hours: [1, 2, 3, 4]      # 估算夜间暗态基线的时段
+  rolling_days: 7                # 滚动窗口天数（适配跨月传感器基线漂移）
+  percentile: 10                 # 取低分位作为当日暗态下界 B_floor
+  plateau_margin_pct: 6.0        # <= dark_floor + margin 判定为暗态
+  min_plateau_minutes: 90        # 暗态平台最短持续分钟数
+
+light_step:
+  min_peak_delta_pct: 8.0        # 1~3 步内触发阶跃/尖峰的最小亮度变化 (%)
+  max_transition_steps: 3        # 允许的跃变跨度（62s 采样下约 1~3 分钟）
+  max_transition_sec: 240        # 跃变时间上限（秒），跨断档不触发
+  post_window_samples: 10        # 跃变后稳态评估窗口（约 10 分钟）
+  sustained_ratio: 0.50          # 持续增量 >= 峰值增量 * 50% 判为 STEP，否则判为 SPIKE
+  flat_plateau_std_max: 1.8      # 平台标准差 <= 1.8 标记为高平稳人工光阶跃
+  cooldown_samples: 4            # 事件去重冷却步数
+
+light_ramp:
+  window_minutes: 45             # 缓变检测窗口（分钟）
+  min_total_delta_pct: 12.0      # 窗口内总变化量阈值
+  max_single_step_pct: 5.0       # 单步最大跳变上限（排除阶跃）
+  monotonic_ratio_min: 0.72      # 同向变化步占比下限
+
+temp_slope:
+  window_minutes: 20             # 温度斜率拟合窗口（分钟）
+  min_rate_c_per_hr: 1.5         # 显著温变速率阈值 (°C/h)
+  min_slope_shift_c_per_hr: 1.2  # 相邻窗口斜率拐点变化阈值
+  min_valid_points: 10           # 窗口内最少有效温度点数
+  cooldown_minutes: 40           # 温变事件最小间隔
+
+sensor_gap:
+  min_gap_sec: 180               # 超过 3 分钟记为一次断档原语

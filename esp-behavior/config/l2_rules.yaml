@@ -1,0 +1,45 @@
+# Layer 2: 上下文行为归因规则（仅消费 Layer 1 原子事件与日级上下文）
+version: "l2-v1.1"
+
+sleep_lights_off:
+  enabled: true
+  hour_start: 20.5               # 20:30
+  hour_end: 27.5                 # 次日 03:30 (24+3.5)
+  min_drop_pct: 10.0             # 持续降幅 >= 10%
+  max_post_std: 2.5              # 关灯后需较平稳
+  max_post_above_floor: 10.0     # 关灯后亮度接近当日 dark_floor
+
+wake_up:
+  enabled: true
+  hour_start: 5.5                # 05:30
+  hour_end: 11.5                 # 11:30
+  min_rise_pct: 10.0             # 持续升幅 >= 10%
+  max_post_std: 2.0              # 平台平稳度过滤自然光云层扰动
+  max_pre_above_floor: 35.0      # 允许自然天亮后再开灯/拉窗帘
+  min_prior_dark_min: 120        # 前置暗态平台加分阈值（分钟）
+
+daytime_activity:
+  enabled: true
+  hour_start: 11.5               # 11:30
+  hour_end: 17.5                 # 17:30
+  min_rise_pct: 12.0             # 午后自然光背景高，抬高阶跃门槛
+  max_post_std: 1.8              # 严格平稳度过滤云层波动
+  nap_dark_min_range: [30, 180]  # 前置暗态 30~180 分钟归类为“午休后恢复”
+
+evening_lights_on:
+  enabled: true
+  hour_start: 17.5               # 17:30
+  hour_end: 22.5                 # 22:30
+  min_rise_pct: 10.0
+  max_post_std: 2.0
+
+likely_away_day:
+  enabled: true
+  min_coverage_pct: 80.0         # 覆盖率不足不判离家
+  artificial_step_min_delta: 12.0
+  artificial_step_max_std: 2.0
+
+thermal_event:
+  enabled: true
+  min_abs_rate_c_per_hr: 3.0     # °C/h（过滤缓慢自然昼夜温变，聚焦开窗/空调等陡变）
+  light_cooccur_window_min: 20   # 与光照阶跃联动的时间窗（分钟）

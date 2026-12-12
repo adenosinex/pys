@@ -1,0 +1,11 @@
+[Unit]
+Description=ESP Behavior Incremental API Sync & Two-Layer Pipeline
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=apphub
+WorkingDirectory=/srv/apphub/code/python/esp-behavior
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/srv/apphub/envs/isolated/esp-behavior/bin/python -m src.pipeline sync
