@@ -182,6 +182,57 @@ class _Alist:
             conn.close()
 
 
+    def od_list(self):
+        data = self.api("POST", "/api/onedrive/list", {}, timeout=180) or {}
+        out = []
+        for it in data.get("files") or []:
+            out.append({"name": it.get("name") or "",
+                        "size": it.get("size") or 0,
+                        "mtime": it.get("mtime") or 0})
+        return out
+
+    def od_remove(self, name):
+        return self.api("POST", "/api/onedrive/remove", {"name": name},
+                        timeout=180)
+
+    def od_upload(self, local_path, name):
+        token = self.login()
+        size = os.path.getsize(local_path)
+        parsed = urllib.parse.urlparse(self.base())
+        conn = http.client.HTTPConnection(parsed.hostname, parsed.port,
+                                          timeout=3600)
+        try:
+            conn.putrequest("PUT", "/api/onedrive/put")
+            conn.putheader("Authorization", token)
+            conn.putheader("File-Path", urllib.parse.quote(name))
+            conn.putheader("Content-Type", "application/octet-stream")
+            conn.putheader("Content-Length", str(size))
+            conn.endheaders()
+            with open(local_path, "rb") as fh:
+                while True:
+                    block = fh.read(1024 * 1024)
+                    if not block:
+                        break
+                    conn.send(block)
+            resp = conn.getresponse()
+            body = resp.read().decode("utf-8", "replace")
+            out = json.loads(body) if body else {}
+            if out.get("code") not in (200, 0, None):
+                raise AlistError("onedrive upload failed: %s"
+                                 % (out.get("message") or resp.status))
+            return out.get("data")
+        finally:
+            conn.close()
+
+    def od_open(self, name):
+        token = self.login()
+        url = (self.base() + "/api/onedrive/get?name="
+               + urllib.parse.quote(name))
+        req = urllib.request.Request(
+            url, headers={"Authorization": token, "User-Agent": "transfer"})
+        return urllib.request.urlopen(req, timeout=120)
+
+
 ALIST = _Alist()
 DRIVE_NAME = DRIVE_DIR.lstrip("/")
 
@@ -191,9 +242,7 @@ def _drive_configured():
 
 
 def _drive_ensure():
-    names = [it.get("name") for it in ALIST.fs_list("/")]
-    if DRIVE_NAME not in names:
-        ALIST.fs_mkdir(DRIVE_DIR)
+    return None  # relay creates the OneDrive folder on demand
 
 
 def _mtime_of(item):
@@ -206,14 +255,7 @@ def _mtime_of(item):
 
 
 def _drive_files():
-    _drive_ensure()
-    out = []
-    for it in ALIST.fs_list(DRIVE_DIR):
-        if it.get("is_dir"):
-            continue
-        out.append({"name": it.get("name") or "",
-                    "size": it.get("size") or 0,
-                    "mtime": _mtime_of(it)})
+    out = ALIST.od_list()
     out.sort(key=lambda x: -x["mtime"])
     return out
 
@@ -225,14 +267,13 @@ def handle_drive_upload(environ):
     done = []
     try:
         _drive_ensure()
-        existing = {it.get("name") for it in ALIST.fs_list(DRIVE_DIR)
-                    if not it.get("is_dir")}
+        existing = {it.get("name") for it in ALIST.od_list()}
         for item in result["saved"]:
             local = os.path.join(DRIVE_TMP, item["name"])
             try:
                 if item["name"] in existing:
-                    ALIST.fs_remove(DRIVE_DIR, [item["name"]])
-                ALIST.upload_file(local, DRIVE_DIR + "/" + item["name"])
+                    ALIST.od_remove(item["name"])
+                ALIST.od_upload(local, item["name"])
                 done.append(item)
             finally:
                 try:
@@ -249,35 +290,16 @@ def handle_drive_download(name):
     safe = _safe_name(urllib.parse.unquote(name))
     if not safe:
         return None, None, 0
-    path = DRIVE_DIR + "/" + safe
+    size = 0
     try:
-        info = ALIST.fs_get(path)
-    except AlistError:
-        return None, None, 0
-    sign = info.get("sign") or ""
-    url = ALIST.base() + "/d" + urllib.parse.quote(path)
-    if sign:
-        url += "?sign=" + urllib.parse.quote(sign)
-    resp = None
-    try:
-        resp = urllib.request.urlopen(
-            urllib.request.Request(url, headers={"User-Agent": "transfer"}),
-            timeout=60)
+        for it in ALIST.od_list():
+            if it.get("name") == safe:
+                size = it.get("size") or 0
+                break
+        resp = ALIST.od_open(safe)
     except Exception:
-        raw = info.get("raw_url") or ""
-        if raw:
-            try:
-                resp = urllib.request.urlopen(
-                    urllib.request.Request(
-                        raw, headers={"User-Agent": "transfer"}),
-                    timeout=60)
-            except Exception:
-                resp = None
-    if resp is None:
         return None, None, 0
-    return resp, safe, info.get("size") or 0
-
-
+    return resp, safe, size
 
 def _safe_name(name):
     name = (name or "").replace("\\", "/").split("/")[-1].strip()
@@ -543,11 +565,11 @@ a.dl{color:#58a6ff;text-decoration:none;font-weight:600;white-space:nowrap}
     <tbody id="rows"></tbody>
   </table></div>
   <div class="meta" id="meta"></div>
-  <h2 class="gtitle">谷歌硬盘</h2>
-  <div class="gsub">直传到谷歌硬盘里的新文件夹「文件中转站」，不占服务器磁盘；文件先经服务器中转，大文件转存要多等一会儿。</div>
+  <h2 class="gtitle">OneDrive</h2>
+  <div class="gsub">直传到 OneDrive 的单独子文件夹「文件中转站」，不占服务器磁盘；文件先经服务器中转，大文件转存要多等一会儿。</div>
   <div class="drop" id="gdrop">
     <strong>拖文件到这里，或点击选择</strong>
-    <span>上传到谷歌硬盘 · 文件中转站文件夹</span>
+    <span>上传到 OneDrive · 文件中转站文件夹</span>
   </div>
   <input type="file" id="gpicker" multiple hidden>
   <div class="queue" id="gqueue"></div>
@@ -612,7 +634,7 @@ async function grefresh(){
   try{
     const r=await fetch("api/drive/files");const d=await r.json();
     tb.innerHTML="";
-    if(!d.ok){tb.innerHTML="<tr><td colspan=5 class=empty>"+(d.error||"谷歌硬盘不可用")+"</td></tr>";$("gmeta").textContent="";return;}
+    if(!d.ok){tb.innerHTML="<tr><td colspan=5 class=empty>"+(d.error||"OneDrive不可用")+"</td></tr>";$("gmeta").textContent="";return;}
     if(!d.files.length){tb.innerHTML="<tr><td colspan=5 class=empty>文件夹还是空的</td></tr>";}
     for(const f of d.files){
       const tr=document.createElement("tr");
@@ -623,7 +645,7 @@ async function grefresh(){
       tb.appendChild(tr);
     }
     let total=0;for(const f of d.files){total+=f.size;}
-    $("gmeta").textContent="谷歌硬盘「文件中转站」共 "+d.files.length+" 个文件，占用 "+fmtSize(total);
+    $("gmeta").textContent="OneDrive「文件中转站」共 "+d.files.length+" 个文件，占用 "+fmtSize(total);
   }catch(e){tb.innerHTML="<tr><td colspan=5 class=empty>读取失败</td></tr>";}
 }
 function gupload(files){
@@ -635,9 +657,9 @@ function gupload(files){
     $("gqueue").appendChild(item);
     const fd=new FormData();fd.append("files",file);
     const xhr=new XMLHttpRequest();xhr.open("POST","api/drive/upload");
-    xhr.upload.onprogress=e=>{if(e.lengthComputable){const p=Math.round(100*e.loaded/e.total);fill.style.width=p+"%";st.textContent=p>=100?"转存谷歌硬盘中…":"上传 "+p+"%";}};
+    xhr.upload.onprogress=e=>{if(e.lengthComputable){const p=Math.round(100*e.loaded/e.total);fill.style.width=p+"%";st.textContent=p>=100?"转存OneDrive中…":"上传 "+p+"%";}};
     xhr.onload=()=>{let d={};try{d=JSON.parse(xhr.responseText);}catch(_){}
-      if(xhr.status===200&&d.ok&&d.saved&&d.saved.length){item.classList.add("done");fill.style.width="100%";st.textContent=d.skipped&&d.skipped.length?"已存入（有文件被拒绝）":"已存入谷歌硬盘";grefresh();}
+      if(xhr.status===200&&d.ok&&d.saved&&d.saved.length){item.classList.add("done");fill.style.width="100%";st.textContent=d.skipped&&d.skipped.length?"已存入（有文件被拒绝）":"已存入OneDrive";grefresh();}
       else{item.classList.add("err");st.textContent=(d.error||("失败 HTTP "+xhr.status));}};
     xhr.onerror=()=>{item.classList.add("err");st.textContent="网络错误";};
     xhr.send(fd);
@@ -713,7 +735,7 @@ def app(environ, start_response):
                          {"ok": False, "error": "bad name"})
         try:
             _drive_ensure()
-            ALIST.fs_remove(DRIVE_DIR, [safe])
+            ALIST.od_remove(safe)
         except AlistError as exc:
             return _json(start_response, "502 Bad Gateway",
                          {"ok": False, "error": str(exc)})
