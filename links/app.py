@@ -5,6 +5,7 @@ This app contains no identity verification: the App Hub platform
 gate in front of /web/links/ performs it centrally, and direct
 access on the local port is trusted.
 """
+import hashlib
 import json
 import os
 import re
@@ -12,6 +13,8 @@ import secrets
 import threading
 import time
 from urllib.parse import urlparse
+import urllib.error
+import urllib.request
 
 import auth
 
@@ -32,6 +35,7 @@ def _platform_data_dir(base):
 
 RUNTIME = _platform_data_dir(BASE)
 LINKS_FILE = os.path.join(RUNTIME, "links.json")
+SEARCH_INDEX_FILE = os.path.join(RUNTIME, "search_index.json")
 OPENCODE_URL = "https://debi.su7.dpdns.org:31426/"
 MAX_LINKS = 500
 
@@ -103,6 +107,7 @@ _PROJCAT_CACHE = {"ts": 0.0, "data": None}
 PROJCAT_KINDS = {
     "html": ("HTML 项目", "平台登记的静态网页项目，点卡片在新窗口打开。", "发布 HTML 项目"),
     "py": ("PY 项目", "平台登记的 Python Web 应用项目，点卡片在新窗口打开。", "发布 PY 项目"),
+    "app": ("轻应用", "平台登记的轻应用（静态页 + 数据接口），点卡片在新窗口打开。", "发布轻应用"),
 }
 
 
@@ -113,6 +118,18 @@ def _panel_db_connect():
     return db
 
 
+# Platform/infrastructure web projects: hidden from the user-facing
+# PY zone (they are services, not user apps). Reachable by direct URL
+# and in the panel console. lightapi = light-app data gateway;
+# oil = retired backend (service stopped, its link 502s);
+# pocketbase = shared database; apirelay = AI relay;
+# dnsmap/dohrelay = DNS platform; subconv = subscription converter;
+# links = this hub itself.
+# View membership is declared in the registry (projects.view /
+# projects.data_api), not hardcoded here. view=hidden keeps platform
+# services out of the PY zone.
+
+
 def _read_registry():
     """Read the panel project registry (read-only): {kind: [entries]}.
     Returns None when the registry cannot be read (missing / locked /
@@ -121,7 +138,7 @@ def _read_registry():
         db = _panel_db_connect()
         try:
             rows = db.execute(
-                "SELECT id, slug, name, project_type, description, created_at "
+                "SELECT id, slug, name, project_type, description, created_at, category, subcategory, sort_order, view, data_api "
                 "FROM projects WHERE project_type IN ('html', 'script', 'web') "
                 "ORDER BY created_at ASC, id ASC").fetchall()
         finally:
@@ -129,8 +146,17 @@ def _read_registry():
     except Exception:
         return None
     out = {"html": [], "py": []}
-    for pid, slug, name, ptype, desc, created in rows:
-        kind = "html" if ptype == "html" else "py"
+    for pid, slug, name, ptype, desc, created, cat, subcat, sortord, view, data_api in rows:
+        view = (view or "").strip()
+        if view == "hidden":
+            continue
+        if view == "pys":
+            kind = "py"
+        elif view in ("app", "html"):
+            kind = "html"
+        else:  # undeclared: derive from hosting form + data dependency
+            kind = "html" if ptype == "html" else "py"
+            view = ("app" if (data_api or "") == "lightapi" else "html") if kind == "html" else "pys"
         # The panel's Python web apps register as project_type "web";
         # they form the "py" zone here and open at /web/<slug>/.
         # Pasted script projects register as "script" (/app/<slug>/).
@@ -140,12 +166,19 @@ def _read_registry():
             url = "/web/%s/" % slug
         else:
             url = "/app/%s/" % slug
-        out[kind].append({
+        entry = {
             "id": pid, "slug": slug, "name": name or slug, "kind": kind,
-            "note": desc or "",
+            "note": desc or "", "category": (cat or "").strip(), "subcategory": (subcat or "").strip(), "sort_order": int(sortord or 0),
+            "view": view, "data_api": (data_api or "none").strip(),
             "url": url,
             "created_at": created,
-        })
+        }
+        out[kind].append(entry)
+        # App classification page: light apps (view=app) plus any project
+        # that declares subcategory "app" for dual listing (e.g. a pys
+        # producer app shown alongside light apps).
+        if view == "app" or (subcat or "").strip() == "app":
+            out.setdefault("app", []).append(entry)
     return out
 
 
@@ -170,6 +203,236 @@ def _registry_cached():
 
 def _invalidate_registry_cache():
     _PROJCAT_CACHE.update(ts=0.0, data=None)
+
+
+# ---------------------------------------------------------------- AI search
+_AI_CACHE = {}
+_AI_LOCK = threading.Lock()
+_AI_CACHE_TTL = 7 * 86400
+
+
+def _load_search_overrides():
+    try:
+        with open(SEARCH_INDEX_FILE, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _slug_from_url(url):
+    m = re.search(r"/(?:web|site|app)/([a-z0-9][a-z0-9\-_]*)/", str(url or ""))
+    return m.group(1) if m else ""
+
+
+def _candidate_url(url):
+    url = str(url or "")
+    return url if url.startswith(("http://", "https://", "/")) else "/" + url
+
+
+def _search_candidates():
+    overrides = _load_search_overrides()
+    by_key = {}
+    order = []
+    reg = _registry_cached() or {}
+    seen_slugs = set()
+    for kind in ("py", "html", "app"):
+        for proj in reg.get(kind, []) or []:
+            slug = proj.get("slug") or ""
+            if not slug or slug in seen_slugs:
+                continue
+            seen_slugs.add(slug)
+            key = "p:" + slug
+            ov = overrides.get(key) or {}
+            cand = {
+                "key": key, "name": proj.get("name") or slug, "url": _candidate_url(proj.get("url")),
+                "category": proj.get("category") or "", "subcategory": proj.get("subcategory") or "",
+                "note": proj.get("note") or "", "kind": "project", "slug": slug,
+                "view": proj.get("view") or kind,
+            }
+            cand["intro"] = ov.get("intro") or cand["note"] or cand["name"]
+            cand["tags"] = ov.get("tags") or [t for t in [cand["category"], cand["subcategory"]] if t]
+            by_key[key] = cand
+            order.append(key)
+    with _links_lock:
+        links = _load_links()
+    for link in links:
+        slug = _slug_from_url(link.get("url"))
+        key = "p:" + slug if slug and ("p:" + slug) in by_key else "b:" + str(link.get("id"))
+        ov = overrides.get(key) or {}
+        if key in by_key:
+            cand = by_key[key]
+            if link.get("name"):
+                cand["name"] = link["name"]
+            if link.get("category"):
+                cand["category"] = link["category"]
+            if link.get("note"):
+                cand["note"] = link["note"]
+            cand["url"] = _candidate_url(link.get("url")) or cand["url"]
+            cand["intro"] = ov.get("intro") or cand["note"] or cand["intro"]
+            if ov.get("tags"):
+                cand["tags"] = ov["tags"]
+            continue
+        cand = {
+            "key": key, "name": link.get("name") or "", "url": _candidate_url(link.get("url")),
+            "category": link.get("category") or "", "subcategory": "",
+            "note": link.get("note") or "", "kind": "link", "slug": slug, "view": "",
+        }
+        cand["intro"] = ov.get("intro") or cand["note"] or cand["name"]
+        cand["tags"] = ov.get("tags") or ([cand["category"]] if cand["category"] else [])
+        by_key[key] = cand
+        order.append(key)
+    candidates = [by_key[k] for k in order]
+    version_src = json.dumps(
+        [[c["key"], c["name"], c["category"], c.get("subcategory", ""), c["intro"], c["tags"]] for c in candidates],
+        ensure_ascii=False, sort_keys=True)
+    version = hashlib.sha256(version_src.encode("utf-8")).hexdigest()[:16]
+    return candidates, version
+
+
+def _relay_token():
+    try:
+        with open("/srv/apirelay/data/credentials.json", "r", encoding="utf-8") as fh:
+            return json.load(fh).get("relay_token") or ""
+    except Exception:
+        return ""
+
+
+def _flash_json(prompt):
+    token = _relay_token()
+    if not token:
+        raise RuntimeError("relay token missing")
+    payload = {
+        "model": "vertex/gemini-3.8-flash",
+        "messages": [
+            {"role": "system", "content": "你只输出 JSON，不输出解释。"},
+            {"role": "user", "content": prompt},
+        ],
+        "temperature": 0,
+    }
+    req = urllib.request.Request(
+        "http://127.0.0.1:19501/v1/chat/completions",
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Authorization": "Bearer " + token},
+        method="POST")
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        body = json.loads(resp.read().decode("utf-8"))
+    text = body["choices"][0]["message"]["content"]
+    m = re.search(r"\{.*\}", text, re.S)
+    if not m:
+        raise RuntimeError("flash output has no JSON")
+    return json.loads(m.group(0))
+
+
+def _str_list(value, limit=12):
+    if not isinstance(value, list):
+        return []
+    out = []
+    for item in value:
+        text = str(item).strip()
+        if text and text not in out:
+            out.append(text[:40])
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _score_candidates(candidates, keywords, synonyms, categories, exclude, candidate_ids):
+    terms = [(t, 1.0) for t in keywords] + [(t, 0.7) for t in synonyms]
+    cat_set = set(categories)
+    id_set = set(candidate_ids)
+    results = []
+    for cand in candidates:
+        name = cand["name"].lower()
+        tags = " ".join(cand.get("tags") or []).lower()
+        cat = (cand.get("category", "") + " " + cand.get("subcategory", "")).lower()
+        intro = (cand.get("intro", "") + " " + cand.get("note", "")).lower()
+        score = 0.0
+        matched = []
+        for term, weight in terms:
+            t = term.lower()
+            hit = 0
+            if t in name:
+                hit = max(hit, 10)
+            if t in tags:
+                hit = max(hit, 7)
+            if t in cat:
+                hit = max(hit, 5)
+            if t in intro:
+                hit = max(hit, 3)
+            if hit:
+                score += hit * weight
+                matched.append(term)
+        if cand.get("category") in cat_set or cand.get("subcategory") in cat_set:
+            score += 6
+        if cand["key"] in id_set:
+            score += 8
+        for term in exclude:
+            if term.lower() in name or term.lower() in intro:
+                score -= 8
+        if score > 0:
+            results.append({"key": cand["key"], "score": round(score, 1), "matched": matched[:6]})
+    results.sort(key=lambda r: -r["score"])
+    return results[:12]
+
+
+def _local_search(candidates, query):
+    terms = [t for t in re.split(r"[\s,，。;；/]+", query.strip()) if t]
+    if not terms:
+        terms = [query.strip()]
+    return _score_candidates(candidates, terms, [], [], [], [])
+
+
+def handle_search_index(environ, start_response):
+    candidates, version = _search_candidates()
+    return _json(start_response, "200 OK", {"ok": True, "version": version, "candidates": candidates})
+
+
+def handle_ai_search(environ, start_response):
+    data = _read_json(environ)
+    query = str(data.get("q") or "").strip()[:200]
+    if not query:
+        return _json(start_response, "400 Bad Request",
+                     {"ok": False, "error": "empty_query", "message": "请输入搜索内容。"})
+    candidates, version = _search_candidates()
+    cache_key = (version, query.lower())
+    with _AI_LOCK:
+        hit = _AI_CACHE.get(cache_key)
+        if hit and time.time() - hit[0] < _AI_CACHE_TTL:
+            return _json(start_response, "200 OK", hit[1])
+    known_cats = sorted({c.get("category", "") for c in candidates if c.get("category")} |
+                        {c.get("subcategory", "") for c in candidates if c.get("subcategory")})
+    catalog = "\n".join(
+        "%s|%s|%s|%s|%s" % (c["key"], c["name"], c.get("category", ""),
+                             (c.get("intro") or "")[:80], ",".join(c.get("tags") or []))
+        for c in candidates)
+    prompt = (
+        "下面是个人导航站的候选目录，每行格式：编号|名称|分类|介绍|标签。\n"
+        "用户用自然语言形容想找的网站。请输出 JSON："
+        "{\"keywords\":[\"核心关键词\"],\"synonyms\":[\"同义词或相关词\"],"
+        "\"categories\":[\"相关分类，只能从目录分类中选\"],\"exclude\":[\"应排除的词\"],"
+        "\"candidate_ids\":[\"最匹配的候选编号，最多5个\"]}。\n"
+        "目录：\n" + catalog + "\n用户形容：" + query)
+    try:
+        ai = _flash_json(prompt)
+        keywords = _str_list(ai.get("keywords"))
+        synonyms = _str_list(ai.get("synonyms"))
+        categories = [c for c in _str_list(ai.get("categories")) if c in known_cats]
+        exclude = _str_list(ai.get("exclude"))
+        valid_keys = {c["key"] for c in candidates}
+        candidate_ids = [k for k in _str_list(ai.get("candidate_ids"), 5) if k in valid_keys]
+        results = _score_candidates(candidates, keywords, synonyms, categories, exclude, candidate_ids)
+        if not results:
+            results = _local_search(candidates, query)
+        payload = {"ok": True, "mode": "ai", "keywords": keywords, "synonyms": synonyms,
+                   "categories": categories, "results": results}
+    except Exception:
+        payload = {"ok": True, "mode": "local", "keywords": [query], "synonyms": [],
+                   "categories": [], "results": _local_search(candidates, query)}
+    with _AI_LOCK:
+        _AI_CACHE[cache_key] = (time.time(), payload)
+    return _json(start_response, "200 OK", payload)
+
 
 
 # ---------------------------------------------------------------- http helpers
@@ -467,7 +730,9 @@ def handle_projects_create(environ, start_response, kind):
             return _json(start_response, "409 Conflict",
                          {"ok": False, "error": "slug_taken", "message": "该标识已被占用，请换一个。"})
         # The panel bridge runs in its own interpreter next to the panel
-        # (/tmp/apphub-register-bridge.py, written by the installer): it
+        # (/srv/apphub/bin/apphub-register-bridge.py, installed durably;
+        # NEVER in /tmp: the box reboot on 2026-11-13 wiped /tmp and broke
+        # every registration with a bare "未知错误" until this was moved): it
         # imports the panel's own services and registers the project
         # through services.project_manager.create_or_update_project,
         # so registration semantics (code dir, data dir, Caddy site
@@ -480,16 +745,19 @@ def handle_projects_create(environ, start_response, kind):
             import subprocess
             cp = subprocess.run(
                 ["/srv/apphub/envs/panel/bin/python",
-                 "/tmp/apphub-register-bridge.py"],
+                 "/srv/apphub/bin/apphub-register-bridge.py"],
                 env=env, capture_output=True, text=True, timeout=20)
             try:
                 result = json.loads((cp.stdout or "").strip().splitlines()[-1])
             except Exception:
                 result = {}
             if cp.returncode != 0 or not result.get("ok"):
+                detail = result.get("error") or None
+                if not detail and (cp.stderr or "").strip():
+                    detail = (cp.stderr or "").strip().splitlines()[-1]
                 return _json(start_response, "502 Bad Gateway",
                              {"ok": False, "error": "register_failed",
-                              "message": "平台登记失败：" + str(result.get("error") or "未知错误")[:200]})
+                              "message": "平台登记失败：" + str(detail or "未知错误")[:200]})
         except Exception as exc:  # noqa: BLE001
             return _json(start_response, "502 Bad Gateway",
                          {"ok": False, "error": "register_failed",
@@ -657,12 +925,18 @@ PAGE_HOME = """<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>微书签</title>
-<style>""" + _CSS_MAIN_HOME + """</style>
+<style>""" + _CSS_MAIN_HOME + """
+.subblock{margin:4px 0 14px}
+.subcat{display:flex;align-items:baseline;gap:8px;font-size:14px;font-weight:600;margin:10px 2px 8px;opacity:.85}
+.subcat .n{font-size:12px;font-weight:400;opacity:.6}
+.secgrid.off{display:none}
+.aiinfo{display:none;margin-top:8px;font-size:13px;color:#666}.aiinfo.show{display:block}.aiinfo .kw{display:inline-block;border:1px solid #ccc;border-radius:999px;padding:2px 8px;margin:2px 4px 2px 0}#aiBtn{margin-left:8px;padding:9px 12px;border-radius:10px;border:1px solid #ccc;background:transparent;cursor:pointer}
+</style>
 </head>
 <body>
 <header>
   <h1>微书签</h1>
-  <input id="q" type="search" placeholder="搜索链接…" autocomplete="off">
+  <input id="q" type="search" placeholder="搜索链接…（回车 AI 搜索）" autocomplete="off"><button id="aiBtn" type="button">AI 搜索</button><div id="aiInfo" class="aiinfo"></div>
   <button id="editToggle" class="tbtn" type="button">编辑</button>
 </header>
 <div class="hintbar">编辑模式：点任意卡片修改，点虚线框添加新链接；打开链接请先退出编辑模式。</div>
@@ -702,49 +976,79 @@ const $ = id => document.getElementById(id);
 let allLinks = [];
 let editing = false;
 let sheetId = null;
-let regData = {html: [], py: []};
-const PROJCAT = {html: {name: "HTML 项目"}, py: {name: "PY 项目"}};
+let regData = {html: [], py: [], app: []};
+const PROJCAT = {html: {name: "HTML 项目"}, py: {name: "PY 项目"}, app: {name: "轻应用"}};
 const APPCATS = {
   py: [
-    {name: "内容媒体", slugs: ["zhihu-core", "yt-audio", "vidlib", "beastlib"]},
-    {name: "文件工具", slugs: ["transfer", "cloudfiles", "nameclean", "filetools"]},
-    {name: "记录数据", slugs: ["records", "cards", "docsnew"]},
-    {name: "网络工具", slugs: ["subconv", "dnsmap", "speedtest", "openrouter"]},
-    {name: "平台效率", slugs: ["links", "clipboard", "burn", "medatlas"]}
+    {name: "待删除", slugs: ["hike-old", "beastlib-old", "medatlas-old"]},
+    {name: "即时工具", slugs: ["ytplay", "yt-audio", "zhihu-core", "subconv"]},
+    {name: "内容媒体", slugs: ["vidlib", "u3magnet", "xlikes"]},
+    {name: "文件工具", slugs: ["transfer", "cloudfiles", "filetools", "pdfview"]},
+    {name: "记录数据", slugs: ["records", "cards", "docsnew", "bill", "subs"]},
+    {name: "网络工具", slugs: ["dnsmap", "speedtest", "openrouter", "apirelay", "directmgr", "dohrelay"]},
+    {name: "平台效率", slugs: ["links", "burn", "chat"]}
   ],
   html: [
-    {name: "实用工具", slugs: ["p1791363651", "p1791168459", "p1790594923", "p1789779981", "p1789648409", "p1785485829", "p1785306635", "p1785206347", "p1780063319", "p1778768844", "magnet", "textuni"]},
-    {name: "AI 与模型", slugs: ["aicn", "p1788428731", "p1788428729", "p1787576892", "p1785741597", "p1780733162", "p1779539600", "aitest", "ormodel"]},
-    {name: "健身与体能", slugs: ["p1783040627", "p1779874258", "p1779872310", "p1779868187", "p1779266591", "p1779202861", "p1779198872", "p1779109601", "p1779020616", "p1778982714", "p1778769593"]},
-    {name: "健康与身体", slugs: ["p1790396626", "p1790396609", "p1783259896", "p1781665039", "p1779697722", "p1778981387"]},
-    {name: "户外与出行", slugs: ["p1792850445", "p1787039714", "p1781923402", "p1780188079", "p1778984453", "p1778983199", "p1778983019", "p1778981876", "p1778981444", "p1778980516"]},
-    {name: "设备与车辆", slugs: ["p1783476971", "p1782215175", "p1779544522", "p1779349290", "p1779001444", "p1778982865", "p1778982461", "p1778981955"]},
-    {name: "认知与社会", slugs: ["p1792563415", "p1791946410", "p1790172372", "p1779853529", "p1779778997", "p1779546460", "p1779090887", "p1778991781", "p1778983287", "p1778982505"]},
-    {name: "选购依据", slugs: ["vps-buying-guide", "vps-benchmark-compare", "vps-platform-limits"]},
+    {name: "常用工具", slugs: []},
+    {name: "AI 与模型", slugs: []},
+    {name: "健康与医疗", slugs: []},
+    {name: "人体图谱", slugs: []},
+    {name: "健身与体能", slugs: []},
+    {name: "户外与出行", slugs: []},
+    {name: "设备与车辆", slugs: []},
+    {name: "生活与社会", slugs: []},
+    {name: "归档区", slugs: []},
   ]
 };
 function catOf(p) {
+  const declared = (p.category || "").trim();
+  if (declared) return declared;
   const cats = p.kind === "py" ? APPCATS.py : APPCATS.html;
   for (const c of cats) if (c.slugs.indexOf(p.slug) >= 0) return c.name;
   return "其他";
 }
 function catOrder(kind) {
   const cats = kind === "py" ? APPCATS.py : APPCATS.html;
-  return cats.map(c => c.name).concat(["其他"]);
+  const names = cats.map(c => c.name);
+  const declared = [];
+  for (const p of (regData[kind] || [])) {
+    const d = (p.category || "").trim();
+    if (d && names.indexOf(d) < 0 && declared.indexOf(d) < 0) declared.push(d);
+  }
+  return names.concat(declared).concat(["其他"]);
 }
 function groupProjects(items, kind) {
+  const sorted = [...items].sort((a, b) => ((a.sort_order || 0) - (b.sort_order || 0)) || ((a.id || 0) - (b.id || 0)));
   const by = new Map();
-  for (const p of items) {
+  for (const p of sorted) {
     const c = catOf(p);
     if (!by.has(c)) by.set(c, []);
     by.get(c).push(p);
   }
-  return catOrder(kind).filter(c => by.has(c)).map(c => ({cat: c, items: by.get(c)}));
+  return catOrder(kind).filter(c => by.has(c)).map(c => {
+    const list = by.get(c);
+    const subs = [];
+    const subMap = new Map();
+    for (const p of list) {
+      const sc = (p.subcategory || "").trim();
+      if (!subMap.has(sc)) { subMap.set(sc, []); subs.push(sc); }
+      subMap.get(sc).push(p);
+    }
+    return {cat: c, items: list, subs: subs.map(sc => ({name: sc, items: subMap.get(sc)}))};
+  });
+}
+function subGroupsHtml(g) {
+  if (!g.subs || g.subs.length <= 1) return '<div class="grid">' + g.items.map(p => projCard(p)).join("") + '</div>';
+  return g.subs.map(sg =>
+    '<div class="subblock">' +
+    (sg.name ? '<h3 class="subcat">' + esc(sg.name) + '<span class="n">' + sg.items.length + '</span></h3>' : "") +
+    '<div class="grid">' + sg.items.map(p => projCard(p)).join("") + '</div></div>'
+  ).join("");
 }
 
-const viewMatch = location.pathname.match(/\/(html|py)\/?$/);
+const viewMatch = location.pathname.match(/\/(html|py|app)\/?$/);
 const catKind = viewMatch ? viewMatch[1] : null;
-const basePath = location.pathname.replace(/\/(html|py)\/?$/, "").replace(/\/?$/, "/");
+const basePath = location.pathname.replace(/\/(html|py|app)\/?$/, "").replace(/\/?$/, "/");
 
 async function api(path, options) {
   const url = path.startsWith("/") ? path : basePath + path;
@@ -759,10 +1063,22 @@ function esc(s) { const d = document.createElement("div"); d.textContent = s ?? 
 function hueOf(s) { let h = 0; for (const ch of s) h = (h * 31 + ch.codePointAt(0)) % 360; return h; }
 function hostOf(u) { try { return new URL(u).host; } catch (e) { return u; } }
 
+let candidates = [], candByKey = {}, aiMode = false, aiResults = [], aiKeywords = [];
+function slugAny(u) { const m = String(u || "").match(/\/(?:web|site|app)\/([a-z0-9\-_]+)\//); return m ? m[1] : ""; }
+function candForLink(l) { return candByKey["b:" + l.id] || candByKey["p:" + slugAny(l.url)] || null; }
+function candText(c) { return ((c.name || "") + " " + (c.category || "") + " " + (c.subcategory || "") + " " + (c.intro || "") + " " + (c.note || "") + " " + ((c.tags || []).join(" ")) + " " + (c.url || "")).toLowerCase(); }
+function candCard(c) {
+  if (c.slug) return projCard({name: c.name, url: c.url, note: c.intro || c.note || "", slug: c.slug});
+  return cardHtml({id: c.key, name: c.name, url: c.url, note: c.intro || c.note || "", category: c.category, created_at: null});
+}
 function groups() {
   const q = $("q").value.trim().toLowerCase();
-  const filtered = allLinks.filter(l => !q ||
-    (l.name + " " + (l.note || "") + " " + l.url + " " + (l.category || "")).toLowerCase().includes(q));
+  const filtered = allLinks.filter(l => {
+    if (!q) return true;
+    const c = candForLink(l);
+    const text = (l.name + " " + (l.note || "") + " " + l.url + " " + (l.category || "") + " " + (c ? candText(c) : "")).toLowerCase();
+    return text.includes(q);
+  });
   const order = [];
   const byCat = new Map();
   for (const l of filtered) {
@@ -812,8 +1128,8 @@ function projCard(p) {
 }
 function specialSectionsHtml() {
   if (editing || catKind || $("q").value.trim()) return "";
-  const zoneNames = {py: "Python 应用", html: "HTML 页面"};
-  const zones = ["py", "html"].map(k => {
+  const zoneNames = {py: "Python 应用", html: "HTML 页面", app: "轻应用"};
+  const zones = ["py", "html", "app"].map(k => {
     const items = regData[k] || [];
     const chips = groupProjects(items, k).map(g =>
       `<a class="chip" href="${k}/?cat=${encodeURIComponent(g.cat)}">${esc(g.cat)}<span class="n">${g.items.length}</span></a>`).join("");
@@ -826,6 +1142,20 @@ function specialSectionsHtml() {
 }
 
 function render() {
+  const q = $("q").value.trim();
+  if (!editing && q && aiMode) {
+    const cards = aiResults.map(r => candByKey[r.key]).filter(Boolean).map(candCard).join("");
+    $("board").innerHTML = `<h2 class="cat">AI 搜索结果<span class="n">${aiResults.length}</span></h2>` +
+      (cards ? `<div class="grid">${cards}</div>` : `<div class="empty">没有匹配的候选，换个说法试试。</div>`);
+    return;
+  }
+  if (!editing && q) {
+    const ql = q.toLowerCase();
+    const hits = candidates.filter(c => candText(c).includes(ql));
+    $("board").innerHTML = `<h2 class="cat">搜索结果<span class="n">${hits.length}</span></h2>` +
+      (hits.length ? `<div class="grid">${hits.map(candCard).join("")}</div>` : `<div class="empty">没有匹配的链接。按回车试试 AI 搜索。</div>`);
+    return;
+  }
   const gs = groups();
   const board = $("board");
   if (!allLinks.length) {
@@ -859,6 +1189,12 @@ async function loadLinks() {
   const {status, data} = await api("api/links");
   if (status !== 200) { $("board").innerHTML = `<div class="empty">加载失败，请刷新重试。</div>`; return; }
   allLinks = data.links || [];
+  const si = await api("api/search-index");
+  if (si.status === 200 && si.data.candidates) {
+    candidates = si.data.candidates;
+    candByKey = {};
+    candidates.forEach(c => candByKey[c.key] = c);
+  }
   const pr = await api("api/projects");
   if (pr.status === 200 && pr.data.projects) regData = pr.data.projects;
   if (catKind) document.title = PROJCAT[catKind].name + " · 微书签";
@@ -907,7 +1243,23 @@ $("editToggle").onclick = () => {
   $("editToggle").classList.toggle("on", editing);
   render();
 };
-$("q").addEventListener("input", render);
+$("q").addEventListener("input", () => { aiMode = false; aiResults = []; $("aiInfo").className = "aiinfo"; render(); });
+async function runAiSearch() {
+  const q = $("q").value.trim();
+  if (!q) return;
+  $("aiInfo").className = "aiinfo show";
+  $("aiInfo").textContent = "AI 搜索中…";
+  const {status, data} = await post("api/ai-search", {q});
+  if (status !== 200 || !data.ok) { $("aiInfo").textContent = "AI 搜索失败，已显示关键词结果。"; aiMode = false; render(); return; }
+  aiMode = true;
+  aiResults = data.results || [];
+  aiKeywords = (data.keywords || []).concat(data.synonyms || []);
+  $("aiInfo").innerHTML = (data.mode === "ai" ? "AI 关键词：" : "关键词：") +
+    aiKeywords.map(k => `<span class="kw">${esc(k)}</span>`).join("");
+  render();
+}
+$("aiBtn").onclick = runAiSearch;
+$("q").addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); runAiSearch(); } });
 
 $("expBtn").onclick = async () => {
   const r = await fetch(basePath + "api/links/export");
@@ -952,7 +1304,12 @@ PAGE_HTML = """<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>微书签</title>
-<style>""" + _CSS_MAIN_CAT + """</style>
+<style>""" + _CSS_MAIN_CAT + """
+.subblock{margin:4px 0 14px}
+.subcat{display:flex;align-items:baseline;gap:8px;font-size:14px;font-weight:600;margin:10px 2px 8px;opacity:.85}
+.subcat .n{font-size:12px;font-weight:400;opacity:.6}
+.secgrid.off{display:none}
+</style>
 </head>
 <body>
 <header>
@@ -968,7 +1325,12 @@ PAGE_HTML = """<!DOCTYPE html>
   <span id="impMsg"></span>
 </div>
 <main id="board"></main>
-<style>""" + _CSS_PUB_HTML + """</style>
+<style>""" + _CSS_PUB_HTML + """
+.subblock{margin:4px 0 14px}
+.subcat{display:flex;align-items:baseline;gap:8px;font-size:14px;font-weight:600;margin:10px 2px 8px;opacity:.85}
+.subcat .n{font-size:12px;font-weight:400;opacity:.6}
+.secgrid.off{display:none}
+</style>
 <section id="pubwrap" hidden>
   <h2 class="cat" style="font-size:17px;opacity:1;">发布 HTML 项目</h2>
   <form id="pubform" class="pubform">
@@ -1023,49 +1385,79 @@ const $ = id => document.getElementById(id);
 let allLinks = [];
 let editing = false;
 let sheetId = null;
-let regData = {html: [], py: []};
-const PROJCAT = {html: {name: "HTML 项目"}, py: {name: "PY 项目"}};
+let regData = {html: [], py: [], app: []};
+const PROJCAT = {html: {name: "HTML 项目"}, py: {name: "PY 项目"}, app: {name: "轻应用"}};
 const APPCATS = {
   py: [
-    {name: "内容媒体", slugs: ["zhihu-core", "yt-audio", "vidlib", "beastlib"]},
-    {name: "文件工具", slugs: ["transfer", "cloudfiles", "nameclean", "filetools"]},
-    {name: "记录数据", slugs: ["records", "cards", "docsnew"]},
-    {name: "网络工具", slugs: ["subconv", "dnsmap", "speedtest", "openrouter"]},
-    {name: "平台效率", slugs: ["links", "clipboard", "burn", "medatlas"]}
+    {name: "待删除", slugs: ["hike-old", "beastlib-old", "medatlas-old"]},
+    {name: "即时工具", slugs: ["ytplay", "yt-audio", "zhihu-core", "subconv"]},
+    {name: "内容媒体", slugs: ["vidlib", "u3magnet", "xlikes"]},
+    {name: "文件工具", slugs: ["transfer", "cloudfiles", "filetools", "pdfview"]},
+    {name: "记录数据", slugs: ["records", "cards", "docsnew", "bill", "subs"]},
+    {name: "网络工具", slugs: ["dnsmap", "speedtest", "openrouter", "apirelay", "directmgr", "dohrelay"]},
+    {name: "平台效率", slugs: ["links", "burn", "chat"]}
   ],
   html: [
-    {name: "实用工具", slugs: ["p1791363651", "p1791168459", "p1790594923", "p1789779981", "p1789648409", "p1785485829", "p1785306635", "p1785206347", "p1780063319", "p1778768844", "magnet", "textuni"]},
-    {name: "AI 与模型", slugs: ["aicn", "p1788428731", "p1788428729", "p1787576892", "p1785741597", "p1780733162", "p1779539600", "aitest", "ormodel"]},
-    {name: "健身与体能", slugs: ["p1783040627", "p1779874258", "p1779872310", "p1779868187", "p1779266591", "p1779202861", "p1779198872", "p1779109601", "p1779020616", "p1778982714", "p1778769593"]},
-    {name: "健康与身体", slugs: ["p1790396626", "p1790396609", "p1783259896", "p1781665039", "p1779697722", "p1778981387"]},
-    {name: "户外与出行", slugs: ["p1792850445", "p1787039714", "p1781923402", "p1780188079", "p1778984453", "p1778983199", "p1778983019", "p1778981876", "p1778981444", "p1778980516"]},
-    {name: "设备与车辆", slugs: ["p1783476971", "p1782215175", "p1779544522", "p1779349290", "p1779001444", "p1778982865", "p1778982461", "p1778981955"]},
-    {name: "认知与社会", slugs: ["p1792563415", "p1791946410", "p1790172372", "p1779853529", "p1779778997", "p1779546460", "p1779090887", "p1778991781", "p1778983287", "p1778982505"]},
-    {name: "选购依据", slugs: ["vps-buying-guide", "vps-benchmark-compare", "vps-platform-limits"]},
+    {name: "常用工具", slugs: []},
+    {name: "AI 与模型", slugs: []},
+    {name: "健康与医疗", slugs: []},
+    {name: "人体图谱", slugs: []},
+    {name: "健身与体能", slugs: []},
+    {name: "户外与出行", slugs: []},
+    {name: "设备与车辆", slugs: []},
+    {name: "生活与社会", slugs: []},
+    {name: "归档区", slugs: []},
   ]
 };
 function catOf(p) {
+  const declared = (p.category || "").trim();
+  if (declared) return declared;
   const cats = p.kind === "py" ? APPCATS.py : APPCATS.html;
   for (const c of cats) if (c.slugs.indexOf(p.slug) >= 0) return c.name;
   return "其他";
 }
 function catOrder(kind) {
   const cats = kind === "py" ? APPCATS.py : APPCATS.html;
-  return cats.map(c => c.name).concat(["其他"]);
+  const names = cats.map(c => c.name);
+  const declared = [];
+  for (const p of (regData[kind] || [])) {
+    const d = (p.category || "").trim();
+    if (d && names.indexOf(d) < 0 && declared.indexOf(d) < 0) declared.push(d);
+  }
+  return names.concat(declared).concat(["其他"]);
 }
 function groupProjects(items, kind) {
+  const sorted = [...items].sort((a, b) => ((a.sort_order || 0) - (b.sort_order || 0)) || ((a.id || 0) - (b.id || 0)));
   const by = new Map();
-  for (const p of items) {
+  for (const p of sorted) {
     const c = catOf(p);
     if (!by.has(c)) by.set(c, []);
     by.get(c).push(p);
   }
-  return catOrder(kind).filter(c => by.has(c)).map(c => ({cat: c, items: by.get(c)}));
+  return catOrder(kind).filter(c => by.has(c)).map(c => {
+    const list = by.get(c);
+    const subs = [];
+    const subMap = new Map();
+    for (const p of list) {
+      const sc = (p.subcategory || "").trim();
+      if (!subMap.has(sc)) { subMap.set(sc, []); subs.push(sc); }
+      subMap.get(sc).push(p);
+    }
+    return {cat: c, items: list, subs: subs.map(sc => ({name: sc, items: subMap.get(sc)}))};
+  });
+}
+function subGroupsHtml(g) {
+  if (!g.subs || g.subs.length <= 1) return '<div class="grid">' + g.items.map(p => projCard(p)).join("") + '</div>';
+  return g.subs.map(sg =>
+    '<div class="subblock">' +
+    (sg.name ? '<h3 class="subcat">' + esc(sg.name) + '<span class="n">' + sg.items.length + '</span></h3>' : "") +
+    '<div class="grid">' + sg.items.map(p => projCard(p)).join("") + '</div></div>'
+  ).join("");
 }
 
-const viewMatch = location.pathname.match(/\/(html|py)\/?$/);
+const viewMatch = location.pathname.match(/\/(html|py|app)\/?$/);
 const catKind = viewMatch ? viewMatch[1] : null;
-const basePath = location.pathname.replace(/\/(html|py)\/?$/, "").replace(/\/?$/, "/");
+const basePath = location.pathname.replace(/\/(html|py|app)\/?$/, "").replace(/\/?$/, "/");
 
 async function api(path, options) {
   const url = path.startsWith("/") ? path : basePath + path;
@@ -1153,7 +1545,7 @@ function renderCatPage(board) {
   }
   let h = `<div class="crumb"><a href="${basePath}">← 返回微书签</a></div>` +
     `<h2 class="cat" style="font-size:17px;opacity:1;margin-top:10px;">${meta.name}<span class="n">${items.length}</span></h2>` +
-    `<div class="intro">${catKind === "html" ? "平台登记的静态网页项目，点卡片在新窗口打开。" : "平台登记的 Python Web 应用项目，点卡片在新窗口打开。"}</div>`;
+    `<div class="intro">${catKind === "html" ? "平台登记的静态网页项目，点卡片在新窗口打开。" : (catKind === "app" ? "平台登记的轻应用（静态页 + 数据接口），点卡片在新窗口打开。" : "平台登记的 Python Web 应用项目，点卡片在新窗口打开。")}</div>`;
   if (!editing && !searching && !focusCat) {
     const recent = [...items].filter(p => p.created_at)
       .sort((a, b) => (b.created_at - a.created_at) || ((b.id || 0) - (a.id || 0))).slice(0, 5);
@@ -1175,7 +1567,7 @@ function renderCatPage(board) {
     h += gs.map(g => {
       const open = searching || expandedCats.has(g.cat);
       return `<h2 class="cat sec" data-sec="${esc(g.cat)}">${esc(g.cat)}<span class="n">${g.items.length}</span><span class="tog">${open ? "收起 ▴" : "展开 ▾"}</span></h2>` +
-        `<div class="grid secgrid${open ? "" : " off"}" data-grid="${esc(g.cat)}">` + g.items.map(p => projCard(p)).join("") + `</div>`;
+        `<div class="secgrid${open ? "" : " off"}" data-grid="${esc(g.cat)}">` + subGroupsHtml(g) + `</div>`;
     }).join("");
   }
   board.innerHTML = h;
@@ -1368,7 +1760,12 @@ PAGE_PY = """<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>微书签</title>
-<style>""" + _CSS_MAIN_CAT + """</style>
+<style>""" + _CSS_MAIN_CAT + """
+.subblock{margin:4px 0 14px}
+.subcat{display:flex;align-items:baseline;gap:8px;font-size:14px;font-weight:600;margin:10px 2px 8px;opacity:.85}
+.subcat .n{font-size:12px;font-weight:400;opacity:.6}
+.secgrid.off{display:none}
+</style>
 </head>
 <body>
 <header>
@@ -1384,7 +1781,12 @@ PAGE_PY = """<!DOCTYPE html>
   <span id="impMsg"></span>
 </div>
 <main id="board"></main>
-<style>""" + _CSS_PUB + """</style>
+<style>""" + _CSS_PUB + """
+.subblock{margin:4px 0 14px}
+.subcat{display:flex;align-items:baseline;gap:8px;font-size:14px;font-weight:600;margin:10px 2px 8px;opacity:.85}
+.subcat .n{font-size:12px;font-weight:400;opacity:.6}
+.secgrid.off{display:none}
+</style>
 <section id="pubwrap" hidden>
   <h2 class="cat" style="font-size:17px;opacity:1;">发布 PY 项目</h2>
   <form id="pubform" class="pubform">
@@ -1432,49 +1834,79 @@ const $ = id => document.getElementById(id);
 let allLinks = [];
 let editing = false;
 let sheetId = null;
-let regData = {html: [], py: []};
-const PROJCAT = {html: {name: "HTML 项目"}, py: {name: "PY 项目"}};
+let regData = {html: [], py: [], app: []};
+const PROJCAT = {html: {name: "HTML 项目"}, py: {name: "PY 项目"}, app: {name: "轻应用"}};
 const APPCATS = {
   py: [
-    {name: "内容媒体", slugs: ["zhihu-core", "yt-audio", "vidlib", "beastlib"]},
-    {name: "文件工具", slugs: ["transfer", "cloudfiles", "nameclean", "filetools"]},
-    {name: "记录数据", slugs: ["records", "cards", "docsnew"]},
-    {name: "网络工具", slugs: ["subconv", "dnsmap", "speedtest", "openrouter"]},
-    {name: "平台效率", slugs: ["links", "clipboard", "burn", "medatlas"]}
+    {name: "待删除", slugs: ["hike-old", "beastlib-old", "medatlas-old"]},
+    {name: "即时工具", slugs: ["ytplay", "yt-audio", "zhihu-core", "subconv"]},
+    {name: "内容媒体", slugs: ["vidlib", "u3magnet", "xlikes"]},
+    {name: "文件工具", slugs: ["transfer", "cloudfiles", "filetools", "pdfview"]},
+    {name: "记录数据", slugs: ["records", "cards", "docsnew", "bill", "subs"]},
+    {name: "网络工具", slugs: ["dnsmap", "speedtest", "openrouter", "apirelay", "directmgr", "dohrelay"]},
+    {name: "平台效率", slugs: ["links", "burn", "chat"]}
   ],
   html: [
-    {name: "实用工具", slugs: ["p1791363651", "p1791168459", "p1790594923", "p1789779981", "p1789648409", "p1785485829", "p1785306635", "p1785206347", "p1780063319", "p1778768844", "magnet", "textuni"]},
-    {name: "AI 与模型", slugs: ["aicn", "p1788428731", "p1788428729", "p1787576892", "p1785741597", "p1780733162", "p1779539600", "aitest", "ormodel"]},
-    {name: "健身与体能", slugs: ["p1783040627", "p1779874258", "p1779872310", "p1779868187", "p1779266591", "p1779202861", "p1779198872", "p1779109601", "p1779020616", "p1778982714", "p1778769593"]},
-    {name: "健康与身体", slugs: ["p1790396626", "p1790396609", "p1783259896", "p1781665039", "p1779697722", "p1778981387"]},
-    {name: "户外与出行", slugs: ["p1792850445", "p1787039714", "p1781923402", "p1780188079", "p1778984453", "p1778983199", "p1778983019", "p1778981876", "p1778981444", "p1778980516"]},
-    {name: "设备与车辆", slugs: ["p1783476971", "p1782215175", "p1779544522", "p1779349290", "p1779001444", "p1778982865", "p1778982461", "p1778981955"]},
-    {name: "认知与社会", slugs: ["p1792563415", "p1791946410", "p1790172372", "p1779853529", "p1779778997", "p1779546460", "p1779090887", "p1778991781", "p1778983287", "p1778982505"]},
-    {name: "选购依据", slugs: ["vps-buying-guide", "vps-benchmark-compare", "vps-platform-limits"]},
+    {name: "常用工具", slugs: []},
+    {name: "AI 与模型", slugs: []},
+    {name: "健康与医疗", slugs: []},
+    {name: "人体图谱", slugs: []},
+    {name: "健身与体能", slugs: []},
+    {name: "户外与出行", slugs: []},
+    {name: "设备与车辆", slugs: []},
+    {name: "生活与社会", slugs: []},
+    {name: "归档区", slugs: []},
   ]
 };
 function catOf(p) {
+  const declared = (p.category || "").trim();
+  if (declared) return declared;
   const cats = p.kind === "py" ? APPCATS.py : APPCATS.html;
   for (const c of cats) if (c.slugs.indexOf(p.slug) >= 0) return c.name;
   return "其他";
 }
 function catOrder(kind) {
   const cats = kind === "py" ? APPCATS.py : APPCATS.html;
-  return cats.map(c => c.name).concat(["其他"]);
+  const names = cats.map(c => c.name);
+  const declared = [];
+  for (const p of (regData[kind] || [])) {
+    const d = (p.category || "").trim();
+    if (d && names.indexOf(d) < 0 && declared.indexOf(d) < 0) declared.push(d);
+  }
+  return names.concat(declared).concat(["其他"]);
 }
 function groupProjects(items, kind) {
+  const sorted = [...items].sort((a, b) => ((a.sort_order || 0) - (b.sort_order || 0)) || ((a.id || 0) - (b.id || 0)));
   const by = new Map();
-  for (const p of items) {
+  for (const p of sorted) {
     const c = catOf(p);
     if (!by.has(c)) by.set(c, []);
     by.get(c).push(p);
   }
-  return catOrder(kind).filter(c => by.has(c)).map(c => ({cat: c, items: by.get(c)}));
+  return catOrder(kind).filter(c => by.has(c)).map(c => {
+    const list = by.get(c);
+    const subs = [];
+    const subMap = new Map();
+    for (const p of list) {
+      const sc = (p.subcategory || "").trim();
+      if (!subMap.has(sc)) { subMap.set(sc, []); subs.push(sc); }
+      subMap.get(sc).push(p);
+    }
+    return {cat: c, items: list, subs: subs.map(sc => ({name: sc, items: subMap.get(sc)}))};
+  });
+}
+function subGroupsHtml(g) {
+  if (!g.subs || g.subs.length <= 1) return '<div class="grid">' + g.items.map(p => projCard(p)).join("") + '</div>';
+  return g.subs.map(sg =>
+    '<div class="subblock">' +
+    (sg.name ? '<h3 class="subcat">' + esc(sg.name) + '<span class="n">' + sg.items.length + '</span></h3>' : "") +
+    '<div class="grid">' + sg.items.map(p => projCard(p)).join("") + '</div></div>'
+  ).join("");
 }
 
-const viewMatch = location.pathname.match(/\/(html|py)\/?$/);
+const viewMatch = location.pathname.match(/\/(html|py|app)\/?$/);
 const catKind = viewMatch ? viewMatch[1] : null;
-const basePath = location.pathname.replace(/\/(html|py)\/?$/, "").replace(/\/?$/, "/");
+const basePath = location.pathname.replace(/\/(html|py|app)\/?$/, "").replace(/\/?$/, "/");
 
 async function api(path, options) {
   const url = path.startsWith("/") ? path : basePath + path;
@@ -1562,7 +1994,7 @@ function renderCatPage(board) {
   }
   let h = `<div class="crumb"><a href="${basePath}">← 返回微书签</a></div>` +
     `<h2 class="cat" style="font-size:17px;opacity:1;margin-top:10px;">${meta.name}<span class="n">${items.length}</span></h2>` +
-    `<div class="intro">${catKind === "html" ? "平台登记的静态网页项目，点卡片在新窗口打开。" : "平台登记的 Python Web 应用项目，点卡片在新窗口打开。"}</div>`;
+    `<div class="intro">${catKind === "html" ? "平台登记的静态网页项目，点卡片在新窗口打开。" : (catKind === "app" ? "平台登记的轻应用（静态页 + 数据接口），点卡片在新窗口打开。" : "平台登记的 Python Web 应用项目，点卡片在新窗口打开。")}</div>`;
   if (!editing && !searching && !focusCat) {
     const recent = [...items].filter(p => p.created_at)
       .sort((a, b) => b.created_at - a.created_at).slice(0, 8);
@@ -1584,7 +2016,7 @@ function renderCatPage(board) {
     h += gs.map(g => {
       const open = searching || expandedCats.has(g.cat);
       return `<h2 class="cat sec" data-sec="${esc(g.cat)}">${esc(g.cat)}<span class="n">${g.items.length}</span><span class="tog">${open ? "收起 ▴" : "展开 ▾"}</span></h2>` +
-        `<div class="grid secgrid${open ? "" : " off"}" data-grid="${esc(g.cat)}">` + g.items.map(p => projCard(p)).join("") + `</div>`;
+        `<div class="secgrid${open ? "" : " off"}" data-grid="${esc(g.cat)}">` + subGroupsHtml(g) + `</div>`;
     }).join("");
   }
   board.innerHTML = h;
@@ -1723,7 +2155,7 @@ window.__afterLoad = () => { $("pubwrap").hidden = false; };
 </html>
 """
 
-PAGES = {None: PAGE_HOME, "html": PAGE_HTML, "py": PAGE_PY}
+PAGES = {None: PAGE_HOME, "html": PAGE_HTML, "py": PAGE_PY, "app": PAGE_PY}
 
 # ---------------------------------------------------------------- router
 
@@ -1736,6 +2168,16 @@ def application(environ, start_response):
             return _json(start_response, "200 OK", {"ok": True, "service": "links"})
         if path == "/api/session" and method == "GET":
             return handle_session(environ, start_response)
+        if path == "/api/search-index" and method == "GET":
+            if not _authed(environ):
+                return _json(start_response, "401 Unauthorized",
+                             {"ok": False, "error": "unauthorized", "message": "请先登录。"})
+            return handle_search_index(environ, start_response)
+        if path == "/api/ai-search" and method == "POST":
+            if not _authed(environ):
+                return _json(start_response, "401 Unauthorized",
+                             {"ok": False, "error": "unauthorized", "message": "请先登录。"})
+            return handle_ai_search(environ, start_response)
         if path in ("/api/setup", "/api/login") and method == "POST":
             return _json(start_response, "404 Not Found",
                          {"ok": False, "error": "not_found", "message": "接口不存在。"})
@@ -1749,6 +2191,9 @@ def application(environ, start_response):
                 reg = _registry_cached()
                 return _json(start_response, "200 OK", {"ok": True, "projects": reg})
             pk = path[len("/api/projects/"):]
+            if pk == "app" and method == "POST":
+                return _json(start_response, "404 Not Found",
+                             {"ok": False, "error": "not_found", "message": "接口不存在。"})
             if pk in PROJCAT_KINDS:
                 if method == "GET":
                     return handle_projects_list(environ, start_response, pk)
@@ -1776,12 +2221,14 @@ def application(environ, start_response):
                     return handle_links_delete(environ, start_response, lid)
             return _json(start_response, "404 Not Found",
                          {"ok": False, "error": "not_found", "message": "接口不存在。"})
-        if path in ("/", "/html", "/html/", "/py", "/py/") and method == "GET":
+        if path in ("/", "/html", "/html/", "/py", "/py/", "/app", "/app/") and method == "GET":
             kind = None
             if path.startswith("/html"):
                 kind = "html"
             elif path.startswith("/py"):
                 kind = "py"
+            elif path.startswith("/app"):
+                kind = "app"
             body = PAGES[kind].encode("utf-8")
             start_response("200 OK", [("Content-Type", "text/html; charset=utf-8"),
                                       ("Content-Length", str(len(body))),
