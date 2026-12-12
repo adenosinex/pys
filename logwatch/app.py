@@ -61,31 +61,56 @@ function buckets(h){
  const nowCst=new Date((D.now+8*3600)*1000);
  if(win==='7d'||win==='30d'){
   const n=win==='7d'?7:30,out=[];
-  for(let i=n-1;i>=0;i--){const dk=new Date(nowCst-i*864e5).toISOString().slice(0,10);let sum=0;
-   for(let hh=0;hh<24;hh++)sum+=ser[dk+'T'+String(hh).padStart(2,'0')]||0;
-   out.push([dk.slice(5),sum,-1])}
+  for(let i=n-1;i>=0;i--){const dk=new Date(nowCst-i*864e5).toISOString().slice(0,10);let sum=0,present=0;
+   for(let hh=0;hh<24;hh++){const k=dk+'T'+String(hh).padStart(2,'0');if(k in ser){present++;sum+=ser[k]}}
+   out.push([dk.slice(5),sum,-1,present])}
   return out;
  }
- const out=[];const base=new Date(nowCst);base.setUTCMinutes(0,0,0);
- for(let i=23;i>=0;i--){const d=new Date(base-i*36e5);out.push([d.getUTCHours()+'时',ser[d.toISOString().slice(0,13)]||0,d.getUTCHours()])}
+ const nh=win==='1h'?6:24,out=[];const base=new Date(nowCst);base.setUTCMinutes(0,0,0);
+ for(let i=nh-1;i>=0;i--){const d=new Date(base-i*36e5);const k=d.toISOString().slice(0,13);
+  out.push([d.getUTCHours()+'时',ser[k]||0,d.getUTCHours(),(k in ser)?1:0])}
  return out;
+}
+function hbars(rows,color){
+ if(!rows||!rows.length)return '<p class=small>暂无数据</p>';
+ const m=Math.max(...rows.map(r=>r[1]),1);
+ return rows.map(r=>'<div style="display:flex;align-items:center;gap:8px;margin:3px 0"><span class="mono" style="flex:0 0 44%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="'+esc(r[0])+'">'+esc(r[0])+'</span><span style="flex:1;background:#8883;border-radius:3px;height:14px"><span style="display:block;height:14px;border-radius:3px;background:'+(color||'#3b82f6')+';width:'+Math.max(1,r[1]/m*100)+'%"></span></span><b class=mono>'+fmt(r[1])+'</b></div>').join('')
+  +'<div class=small>横轴独立刻度，峰值 '+fmt(m)+'</div>';
+}
+function auditBars(h){
+ const nowCst=new Date((D.now+8*3600)*1000);
+ const nd=win==='7d'?7:win==='30d'?30:2;
+ const days={};for(let i=nd-1;i>=0;i--){days[new Date(nowCst-i*864e5).toISOString().slice(5,10)]=0}
+ ((h.ssh||{}).accepted||[]).forEach(a=>{
+  const md=String(a.time||'').slice(0,5);if(md in days)days[md]++});
+ return hbars(Object.entries(days),'#22c55e')
+  +'<div class=small>样本为 collect 保留的最近成功登录（非全量），按日计数，窗口外不计</div>';
 }
 function chart(h){
  const bk=buckets(h), cur=bk.map(b=>b[1]);
+ const daily=(win==='7d'||win==='30d');
  let m=Math.max(...cur,1);
+ if(win==='24h'){const base=h.baseline24||[];bk.forEach(b=>{m=Math.max(m,base[b[2]]||0)})}
  if(uni){m=Math.max(...D.hosts.flatMap(x=>buckets(x).map(b=>b[1])),1)}
- const W=720,H=180,B=22,bw=W/bk.length;
- let bars='',line='';
- cur.forEach((v,i)=>{const bh=v/m*(H-B);const hl=(win==='1h'&&i===bk.length-1);
-  bars+='<rect x="'+(i*bw+2)+'" y="'+(H-B-bh)+'" width="'+Math.max(bw-4,1)+'" height="'+bh+'" fill="'+(hl?'#ef4444':'#3b82f6')+'" opacity=".75"><title>'+bk[i][0]+' '+v+'</title></rect>'});
+ const W=720,H=190,B=22,L=46,bw=(W-L)/bk.length;
+ let bars='',line='',grid='';
+ [0,0.5,1].forEach(f=>{const y=H-B-f*(H-B-8);
+  grid+='<line x1="'+L+'" y1="'+y+'" x2="'+W+'" y2="'+y+'" stroke="#888" stroke-opacity=".25"/>'
+   +'<text x="'+(L-4)+'" y="'+(y+3)+'" text-anchor="end">'+fmt(Math.round(m*f))+'</text>'});
+ cur.forEach((v,i)=>{const bh=v/m*(H-B-8);const hl=(win==='1h'&&i===bk.length-1);
+  const gap=daily?(bk[i][3]<12&&i<bk.length-1):bk[i][3]===0;
+  bars+='<rect x="'+(L+i*bw+2)+'" y="'+(H-B-bh)+'" width="'+Math.max(bw-4,1)+'" height="'+Math.max(bh,gap?3:0)+'" fill="'+(gap?'#888':hl?'#ef4444':'#3b82f6')+'" opacity="'+(gap?.35:.75)+'"><title>'+bk[i][0]+(gap?' 数据缺口（未采集）':' '+v)+'</title></rect>'});
  if(win==='24h'){const base=h.baseline24||Array(24).fill(0);
-  bk.forEach((b,i)=>{line+=(i?'L':'M')+(i*bw+bw/2)+' '+(H-B-(base[b[2]]||0)/m*(H-B))+' '})}
+  bk.forEach((b,i)=>{line+=(i?'L':'M')+(L+i*bw+bw/2)+' '+(H-B-(base[b[2]]||0)/m*(H-B-8))+' '})}
  let labels='';const step=Math.max(1,Math.ceil(bk.length/8));
- for(let i=0;i<bk.length;i+=step){labels+='<text x="'+(i*bw+2)+'" y="'+(H-6)+'">'+bk[i][0]+'</text>'}
- const cap=win==='1h'?'柱：近24h小时分布 · 红柱为当前小时（'+fmt(h.windows['1h'])+' 次） · 峰值 '+fmt(m)
-  :win==='24h'?'柱：近24h（按时钟小时） · 黄虚线：近30日同时段均值 · 峰值 '+fmt(m)
-  :'柱：近'+(win==='7d'?'7天':'30天')+'按日汇总 · 峰值 '+fmt(m)+'/日';
- return '<svg viewBox="0 0 '+W+' '+H+'" style="width:100%">'+bars+(line?'<path d="'+line+'" fill="none" stroke="#eab308" stroke-width="2" stroke-dasharray="5 3"/>':'')+labels+'</svg><div class=small>'+cap+'</div>';
+ for(let i=0;i<bk.length;i+=step){labels+='<text x="'+(L+i*bw+2)+'" y="'+(H-6)+'">'+bk[i][0]+'</text>'}
+ const cap=(win==='1h'?'柱：近6小时 · 红柱为当前小时（'+fmt(h.windows['1h'])+' 次）'
+  :win==='24h'?'柱：近24h（按时钟小时） · 黄虚线：近30日同时段均值'
+  :'柱：近'+(win==='7d'?'7天':'30天')+'按日汇总，灰柱为采集缺口')
+  +' · 纵轴峰值 '+fmt(m)+(daily?'/日':'/时')
+  +' · '+(uni?'全局刻度（三台同尺）':'独立刻度（本机本周期）')
+  +(win==='30d'?' · 12-01 前为密码失败口径、后为扩展信号，跨期不可直接比':'');
+ return '<svg viewBox="0 0 '+W+' '+H+'" style="width:100%">'+grid+bars+(line?'<path d="'+line+'" fill="none" stroke="#eab308" stroke-width="2" stroke-dasharray="5 3"/>':'')+labels+'</svg><div class=small>'+cap+'</div>';
 }
 function tbl(rows,pathCol){return '<table>'+rows.map(r=>'<tr>'+r.map((c,i)=>'<td class="mono'+(i===pathCol?' path':'')+'" title="'+esc(c)+'">'+esc(c)+'</td>').join('')+'</tr>').join('')+'</table>'}
 function cluster(paths){
@@ -108,25 +133,30 @@ function render(){
  const views=[['trend','趋势变化'],['ssh','SSH 暴破'],['web','Web 扫描'],['audit','登录审计'],['kb','知识库']];
  document.getElementById('views').innerHTML=views.map(([k,n])=>'<button class="tab'+(view===k?' sel':'')+'" data-view="'+k+'">'+n+'</button>').join('')
   +['1h','24h','7d','30d'].map(w=>'<button class="tab'+(win===w?' sel':'')+'" data-win="'+w+'">'+w.toUpperCase()+'</button>').join('')
-  +'<button class="tab'+(uni?' sel':'')+'" data-uni="1">'+(uni?'全局刻度':'独立刻度')+'</button>';
+  +'<button class="tab'+(uni?' sel':'')+'" data-uni="1">'+(uni?'刻度：全局':'刻度：独立')+'</button>';
  document.querySelectorAll('[data-view]').forEach(b=>b.onclick=()=>{view=b.dataset.view;render()});
  document.querySelectorAll('[data-win]').forEach(b=>b.onclick=()=>{win=b.dataset.win;render()});
  document.querySelectorAll('[data-uni]').forEach(b=>b.onclick=()=>{uni=!uni;render()});
  document.getElementById('nodes').innerHTML=D.hosts.map(h=>{
   const fresh=h.age_sec<1200?'var(--ok)':(h.age_sec<3600?'var(--warn)':'var(--bad)');
-  const d=h.delta24;const badge=d===null?'':(d>0?'<span class="badge up">▲'+d+'%</span>':'<span class="badge down">▼'+Math.abs(d)+'%</span>');
+  const d=(h.deltas||{})[win];const badge=(d===null||d===undefined)?'<span class="badge" title="上周期数据不足（采集缺口），无对比">无对比</span>':(d>0?'<span class="badge up" title="较上个'+win.toUpperCase()+'周期">▲'+d+'% 上周期</span>':'<span class="badge down" title="较上个'+win.toUpperCase()+'周期">▼'+Math.abs(d)+'% 上周期</span>');
   return '<div class="node'+(sel===h.host?' sel':'')+'" data-host="'+esc(h.host)+'"><h2><span class=dot style="background:'+fresh+'"></span>'+esc(h.host)+' '+badge+'</h2>'
   +'<div class=kpi><span>'+win.toUpperCase()+'窗口尝试<br><b>'+fmt(h.windows[win])+'</b></span><span>近24h尝试<br><b>'+fmt((h.ssh.recent&&h.ssh.recent['24h'].attempts)??h.windows['24h'])+'</b></span><span>近7天<br><b>'+fmt((h.ssh.recent&&h.ssh.recent['7d'].attempts)??h.windows['7d'])+'</b></span><span>累计（历史）<br><b>'+fmt(h.ssh.failed_total)+'</b></span></div><div class=small>来源IP 近24h '+fmt(h.ssh.recent?h.ssh.recent['24h'].uniq_ip:0)+' · 累计 '+fmt(h.ssh.uniq_ip)+'</div>'
   +spark(buckets(h).map(b=>b[1]))+'<div class=small>'+Math.round(h.age_sec/60)+' 分钟前更新</div></div>'}).join('');
  document.querySelectorAll('[data-host]').forEach(n=>n.onclick=()=>{sel=n.dataset.host;render()});
  const h=D.hosts.find(x=>x.host===sel)||D.hosts[0];if(!h){document.getElementById('work').innerHTML='暂无数据';return}
  sel=h.host;const s=h.ssh||{},w=h.web||{};let body='';
- if(view==='trend'){body=chart(h)+'<h3>窗口汇总</h3><div class=kpi>'+['1h','24h','7d','30d'].map(w=>'<span'+(w===win?' style="color:var(--ac)"':'')+'>'+w.toUpperCase()+'<br><b>'+fmt(h.windows[w])+'</b></span>').join('')+'</div>'}
- if(view==='ssh'){const r=s.recent||{};const wt=win==='24h'?['近24h攻击来源 Top',(r['24h']||{}).top_ips]:win==='7d'?['近7天攻击来源 Top',(r['7d']||{}).top_ips]:['攻击来源 Top（'+win.toUpperCase()+' 无窗口明细，显示历史累计）',s.top_ips];body='<h3>'+wt[0]+'</h3>'+tbl(matchQ((wt[1]||[]).slice(0,10)))+'<h3>近7天攻击来源 Top</h3>'+tbl(matchQ(((r['7d']||{}).top_ips||[]).slice(0,10)))+'<h3>历史累计攻击来源 Top</h3>'+tbl(matchQ((s.top_ips||[]).slice(0,10)))+'<h3>被试用户名（历史累计）</h3>'+tbl(matchQ((s.top_users||[]).slice(0,10)));
+ if(view==='trend'){body=chart(h)+'<h3>窗口汇总（环比为较上个等长周期）</h3><div class=kpi>'+['1h','24h','7d','30d'].map(w=>{const dd=(h.deltas||{})[w];return '<span'+(w===win?' style="color:var(--ac)"':'')+'>'+w.toUpperCase()+'<br><b>'+fmt(h.windows[w])+'</b><br><span class=small>'+((dd===null||dd===undefined)?'无对比数据':(dd>0?'▲'+dd+'%':'▼'+Math.abs(dd)+'%'))+'</span></span>'}).join('')+'</div>'}
+ if(view==='ssh'){const r=s.recent||{};const wt=win==='24h'?['近24h攻击来源 Top',(r['24h']||{}).top_ips]:win==='7d'?['近7天攻击来源 Top',(r['7d']||{}).top_ips]:['攻击来源 Top（'+win.toUpperCase()+' 无窗口明细，显示历史累计）',s.top_ips];body=chart(h)+'<h3>'+wt[0]+'</h3>'+tbl(matchQ((wt[1]||[]).slice(0,10)))+'<h3>近7天攻击来源 Top</h3>'+tbl(matchQ(((r['7d']||{}).top_ips||[]).slice(0,10)))+'<h3>历史累计攻击来源 Top</h3>'+tbl(matchQ((s.top_ips||[]).slice(0,10)))+'<h3>被试用户名（历史累计）</h3>'+tbl(matchQ((s.top_users||[]).slice(0,10)));
   const hp=h.honeypot;if(hp){body+='<h3>蜜罐捕获</h3><div class=kpi><span>登录尝试<br><b>'+fmt(hp.attempts)+'</b></span><span>来源IP<br><b>'+fmt(hp.uniq_ip)+'</b></span></div><h3>Top 密码</h3>'+tbl(matchQ((hp.top_passwords||[]).slice(0,8)))+'<h3>Top 命令</h3>'+tbl(matchQ((hp.top_commands||[]).slice(0,8)))}}
- if(view==='web'){body='<h3>扫描路径（前缀聚类）</h3>'+tbl(matchQ(cluster(w.top_paths).slice(0,12)),0)+'<h3>原始路径 Top</h3>'+tbl(matchQ((w.top_paths||[]).slice(0,10)),0)}
- if(view==='audit'){body='<h3>最近成功登录</h3>'+tbl(matchQ((s.accepted||[]).slice(0,10).map(a=>[a.time,a.method,a.user,a.ip])))}
- if(view==='kb'){body=KB.map(([t,c])=>'<h3>'+esc(t)+'</h3><p style="line-height:1.7">'+esc(c)+'</p>').join('')}
+ if(view==='web'){body='<h3>扫描路径 Top（前缀聚类）</h3>'+hbars(cluster(w.top_paths).slice(0,10),'#f97316')
+  +'<h3>响应状态分布</h3>'+hbars((w.status||[]).slice(0,8),'#a855f7')
+  +'<p class=small>Web 为累计快照（总请求 '+fmt(w.total)+'），collect 未采集 Web 小时序列，周期切换不改变此图；趋势见 SSH/趋势分类。</p>'
+  +'<h3>扫描路径（前缀聚类）</h3>'+tbl(matchQ(cluster(w.top_paths).slice(0,12)),0)+'<h3>原始路径 Top</h3>'+tbl(matchQ((w.top_paths||[]).slice(0,10)),0)}
+ if(view==='audit'){body='<h3>成功登录按日（'+win.toUpperCase()+' 窗口）</h3>'+auditBars(h)+'<h3>最近成功登录</h3>'+tbl(matchQ((s.accepted||[]).slice(0,10).map(a=>[a.time,a.method,a.user,a.ip])))}
+ if(view==='kb'){body='<h3>三台 '+win.toUpperCase()+' 窗口 SSH 尝试速览</h3>'+hbars(D.hosts.map(x=>[x.host,x.windows[win]]))
+  +'<p class=small>知识库为静态文本，无时间序列；上图为当前周期三台窗口量，随周期切换。</p>'
+  +KB.map(([t,c])=>'<h3>'+esc(t)+'</h3><p style="line-height:1.7">'+esc(c)+'</p>').join('')}
  const coord=D.coord||[];
  if(coord.length){body+='<h3>协同攻击 IP（同时打多台）</h3>'+tbl(matchQ(coord.map(c=>[c.ip,c.hosts.join('+')])))+'<h3>封禁命令</h3><pre class=mono style="white-space:pre-wrap">'+esc(coord.map(c=>'nft add element inet filter blocklist { '+c.ip+' }').join(String.fromCharCode(10)))+'</pre>'}
  document.getElementById('work').innerHTML='<h2>'+esc(h.host)+'</h2><p class=small>数据时间 '+esc(h.generated_at||'—')+'</p>'+body;
@@ -1212,9 +1242,22 @@ def app(environ, start_response):
                 h['windows']['24h'] = recent['24h'].get('attempts', h['windows']['24h'])
             if recent.get('7d'):
                 h['windows']['7d'] = recent['7d'].get('attempts', h['windows']['7d'])
-            prev_cut = hkey(now_cst - timedelta(hours=48))
-            prev24 = sum(cnt for hr, cnt in series if prev_cut < hr <= base_end)
-            h['delta24'] = (round((h['windows']['24h'] - prev24) / prev24 * 100) if prev24 else None)
+            def wrange(end_off, hours):
+                hi = hkey(now_cst - timedelta(hours=end_off))
+                lo = hkey(now_cst - timedelta(hours=end_off + hours))
+                vals = [cnt for hr, cnt in series if lo < hr <= hi]
+                return sum(vals), len(vals)
+            # 环比按所选周期与上个等长周期比；任一侧小时覆盖 <85%
+            # （如 12-02~04 采集缺口）则无对比，不拿缺口当零。
+            h['deltas'] = {}
+            for wname, wh in (('1h', 1), ('24h', 24), ('7d', 168), ('30d', 720)):
+                cur, cur_n = wrange(0, wh)
+                prev, prev_n = wrange(wh, wh)
+                if prev > 0 and prev_n >= wh * 0.85 and cur_n >= wh * 0.85:
+                    h['deltas'][wname] = round((cur - prev) / prev * 100)
+                else:
+                    h['deltas'][wname] = None
+            h['delta24'] = h['deltas']['24h']
             hosts.append(h)
         ip_hosts = {}
         for h in hosts:

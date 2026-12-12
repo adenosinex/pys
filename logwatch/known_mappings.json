@@ -1,0 +1,29 @@
+{
+ "comment": "已知 IP 特征段→站点映射（推断，非 SNI 实测）。改此文件即生效（按 mtime 热加载）。org_contains 限定基础设施商，ipv4_last_octet/ipv6_last_hextet 为 Fastly Anycast 末位特征，exact_ips 为精确 IP。",
+ "rules": [
+  {
+   "name": "X 视频（video.twimg.com·映射推断）",
+   "kind": "site",
+   "org_contains": "fastly",
+   "ipv4_last_octet": 158,
+   "ipv6_last_hextet": "158",
+   "note": "dualstack.video.twitter.map.fastly.net / video.twimg.com 正向解析核验 2026-12-10（151.101.196.158、2a04:4e42:2e::158）；146.75.92.158 同末位"
+  },
+  {
+   "name": "X 图片/静态（twimg·映射推断）",
+   "kind": "site",
+   "org_contains": "fastly",
+   "ipv4_last_octet": 159,
+   "ipv6_last_hextet": "159",
+   "note": "dualstack.twimg.twitter.map.fastly.net 正向解析核验 2026-12-10（151.101.196.159、2a04:4e42:2e::159）；pbs/abs.twimg.com 解析至 146.75.92.159"
+  },
+  {
+   "name": "X 主站/短链（映射推断）",
+   "kind": "site",
+   "exact_ips": [
+    "151.101.194.146"
+   ],
+   "note": "用户提供映射，未独立核实：x.com/t.co 当前正向解析为 Cloudflare 地址，此 IP 仅按精确地址归类，不做末位推广"
+  }
+ ]
+}
