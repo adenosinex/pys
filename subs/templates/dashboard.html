@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+{% block title %}总览{% endblock %}
+{% block content %}
+<div class="stat">
+  <div class="box"><div class="num" style="color:#b91c1c">{{ expired|length }}</div><div class="lbl">已过期</div></div>
+  <div class="box"><div class="num" style="color:#92400e">{{ soon|length }}</div><div class="lbl">7 天内到期</div></div>
+  <div class="box"><div class="num" style="color:#166534">{{ normal|length }}</div><div class="lbl">正常</div></div>
+  <div class="box"><div class="num">{{ total }}</div><div class="lbl">全部订阅</div></div>
+</div>
+
+<div class="card">
+  <div class="row"><span class="name">支出（{{ base }}）</span></div>
+  <div class="meta">月均 {{ "%.2f"|format(monthly) }} · 年均 {{ "%.2f"|format(annual) }}（按周期折算，汇率 1:1，未接实时汇率）</div>
+</div>
+
+{% if soon or expired %}
+<h2>需要处理</h2>
+{% for s in expired + soon %}
+<div class="card">
+  <div class="row">
+    <span class="name">{{ s.name }}</span>
+    {% if s.days_left < 0 %}<span class="badge expired">已过期 {{ -s.days_left }} 天</span>
+    {% else %}<span class="badge soon">剩 {{ s.days_left }} 天</span>{% endif %}
+  </div>
+  <div class="meta">{{ s.plan }} · {{ s.amount }} {{ s.currency }} · {{ s.eff_date }}</div>
+</div>
+{% endfor %}
+{% endif %}
+
+<h2>未来 30 天续费</h2>
+{% if timeline %}
+{% for s in timeline %}
+<div class="card">
+  <div class="row"><span class="name">{{ s.name }}</span><span class="badge">剩 {{ s.days_left }} 天</span></div>
+  <div class="meta">{{ s.eff_date }} · {{ s.plan }} · {{ s.amount }} {{ s.currency }}</div>
+</div>
+{% endfor %}
+{% else %}
+<p class="muted">未来 30 天内没有续费。</p>
+{% endif %}
+
+<h2>分类占比</h2>
+<div class="card">
+  {% for cat, n in cat_counts.items() %}
+  <div class="row"><span>{{ cat }}</span><span class="badge">{{ n }} 个</span></div>
+  {% endfor %}
+</div>
+
+<h2>即将续费</h2>
+{% for s in upcoming %}
+<div class="card">
+  <div class="row"><span class="name">{{ s.name }}</span><span class="badge ok">{{ s.eff_date }}</span></div>
+  <div class="meta">{{ s.plan }} · {{ s.amount }} {{ s.currency }} · {{ cycle_label[s.cycle] if s.billing_type == 'recurring' else '一次性' }}</div>
+</div>
+{% endfor %}
+<p class="muted">今天 {{ today }}。DediRock / nc / 机场的续费日尚未确认，请在「订阅」里手动添加。</p>
+{% endblock %}

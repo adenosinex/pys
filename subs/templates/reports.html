@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block title %}报表{% endblock %}
+{% block content %}
+<h2>按分类统计（{{ base }}，月均 / 年均）</h2>
+<div class="card">
+<table>
+  <tr><th>分类</th><th>数量</th><th>月均</th><th>年均</th></tr>
+  {% for cat, e in by_cat.items() %}
+  <tr><td>{{ cat }}</td><td>{{ e.count }}</td><td>{{ "%.2f"|format(e.monthly) }}</td><td>{{ "%.2f"|format(e.annual) }}</td></tr>
+  {% endfor %}
+</table>
+</div>
+
+<h2>未来 12 个月续费</h2>
+<div class="card">
+<table>
+  <tr><th>月份</th><th>笔数</th><th>金额合计</th></tr>
+  {% for key, e in by_month %}
+  <tr><td>{{ key }}</td><td>{{ e.count }}</td><td>{{ "%.2f"|format(e.amount) }}</td></tr>
+  {% endfor %}
+</table>
+</div>
+<p class="muted">金额按各自货币原值相加（MVP 未接实时汇率，仅作参考）。</p>
+<div class="actions">
+  <a class="btn primary" href="{{ url_for('reports_csv') }}">导出 CSV</a>
+</div>
+{% endblock %}

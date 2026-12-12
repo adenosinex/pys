@@ -1,0 +1,121 @@
+{% extends "base.html" %}
+{% block title %}{{ '添加订阅' if is_new else '编辑订阅' }}{% endblock %}
+{% block content %}
+<h2>{{ '添加订阅' if is_new else '编辑订阅' }}</h2>
+<form method="post">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+  <label>名称 *</label>
+  <input name="name" required value="{{ sub.name if sub else '' }}" placeholder="例如 Shock Hosting">
+  <label>套餐</label>
+  <input name="plan" value="{{ sub.plan if sub else '' }}" placeholder="例如 SSD-KVM-2GB">
+  <div class="grid2">
+    <div>
+      <label>金额 *</label>
+      <input name="amount" type="number" step="0.01" min="0" required value="{{ sub.amount if sub else '' }}">
+    </div>
+    <div>
+      <label>货币</label>
+      <select name="currency">
+        {% for c in ['USD','CNY','EUR','JPY','HKD'] %}
+        <option value="{{ c }}" {{ 'selected' if sub and sub.currency == c else '' }}>{{ c }}</option>
+        {% endfor %}
+      </select>
+    </div>
+  </div>
+  <div class="grid2">
+    <div>
+      <label>计费类型</label>
+      <select name="billing_type">
+        <option value="recurring" {{ 'selected' if not sub or sub.billing_type == 'recurring' else '' }}>循环订阅</option>
+        <option value="one_time" {{ 'selected' if sub and sub.billing_type == 'one_time' else '' }}>一次性 / 试用</option>
+        <option value="quota" {{ 'selected' if sub and sub.billing_type == 'quota' else '' }}>额度（余额消耗）</option>
+      </select>
+    </div>
+    <div>
+      <label>周期</label>
+      <select name="cycle">
+        {% for k, v in [('monthly','每月'),('quarterly','每季度'),('semiannual','每半年'),('yearly','每年')] %}
+        <option value="{{ k }}" {{ 'selected' if sub and sub.cycle == k else '' }}>{{ v }}</option>
+        {% endfor %}
+      </select>
+    </div>
+  </div>
+  <div class="grid2">
+    <div>
+      <label>每几周期</label>
+      <input name="cycle_count" type="number" min="1" value="{{ sub.cycle_count if sub else 1 }}">
+    </div>
+    <div>
+      <label>开始日期</label>
+      <input name="start_date" type="date" value="{{ sub.start_date if sub else '' }}">
+    </div>
+  </div>
+  <label>下次续费日 *（循环订阅必填）</label>
+  <input name="next_renewal_date" type="date" value="{{ sub.next_renewal_date if sub else '' }}">
+  <h3 style="margin-top:16px">额度（仅额度类型填写，金额填 0）</h3>
+  <p class="muted">保存时按“剩余额度 ÷ 每月消耗”自动算出到期日，余额改了到期日跟着变。</p>
+  <div class="grid2">
+    <div>
+      <label>剩余额度 *</label>
+      <input name="balance" type="number" step="0.01" min="0" value="{{ sub.balance if sub and sub.balance is not none else '' }}">
+    </div>
+    <div>
+      <label>额度单位</label>
+      <input name="balance_unit" value="{{ sub.balance_unit if sub else '' }}" placeholder="例如 ¥ / GB / 元">
+    </div>
+  </div>
+  <label>每月消耗 *</label>
+  <input name="monthly_consumption" type="number" step="0.01" min="0" value="{{ sub.monthly_consumption if sub and sub.monthly_consumption is not none else '' }}">
+  <div class="grid2">
+    <div>
+      <label>试用结束日（一次性）</label>
+      <input name="trial_end" type="date" value="{{ sub.trial_end if sub else '' }}">
+    </div>
+    <div>
+      <label>取消截止日</label>
+      <input name="cancel_by" type="date" value="{{ sub.cancel_by if sub else '' }}">
+    </div>
+  </div>
+  <div class="grid2">
+    <div>
+      <label>分类</label>
+      <select name="category_id">
+        {% for c in cats %}
+        <option value="{{ c.id }}" {{ 'selected' if sub and sub.category_id == c.id else '' }}>{{ c.name }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div>
+      <label>支付方式</label>
+      <select name="payment_method_id">
+        <option value="">—</option>
+        {% for p in pays %}
+        <option value="{{ p.id }}" {{ 'selected' if sub and sub.payment_method_id == p.id else '' }}>{{ p.name }}</option>
+        {% endfor %}
+      </select>
+    </div>
+  </div>
+  <div class="grid2">
+    <div>
+      <label>卡尾号（4 位）</label>
+      <input name="card_last4" maxlength="4" value="{{ sub.card_last4 if sub else '' }}">
+    </div>
+    <div>
+      <label>卡到期（YYYY-MM）</label>
+      <input name="card_expiry" value="{{ sub.card_expiry if sub else '' }}" placeholder="2028-01">
+    </div>
+  </div>
+  <label>提前提醒天数（逗号分隔）</label>
+  <input name="remind_days_before" value="{{ sub.remind_days_before if sub else '7,6,5,4,3,2,1' }}">
+  <label>备注</label>
+  <input name="remark" value="{{ sub.remark if sub else '' }}">
+  <label>附注</label>
+  <textarea name="notes" rows="3">{{ sub.notes if sub else '' }}</textarea>
+  <label><input type="checkbox" name="is_active" {{ 'checked' if not sub or sub.is_active else '' }}> 在用</label>
+  <label><input type="checkbox" name="auto_renew" {{ 'checked' if not sub or sub.auto_renew else '' }}> 自动续费</label>
+  <div class="actions">
+    <button class="btn primary" type="submit">保存</button>
+    <a class="btn" href="{{ url_for('sub_list') }}">取消</a>
+  </div>
+</form>
+{% endblock %}

@@ -1,0 +1,55 @@
+{% extends "base.html" %}
+{% block title %}设置{% endblock %}
+{% block content %}
+<h2>设置</h2>
+<form method="post">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+  <label>基础货币（支出统计用，MVP 按 1:1 折算）</label>
+  <select name="base_currency">
+    {% for c in ['USD','CNY','EUR','JPY','HKD'] %}
+    <option value="{{ c }}" {{ 'selected' if base == c else '' }}>{{ c }}</option>
+    {% endfor %}
+  </select>
+  <label>默认提前提醒天数（逗号分隔）</label>
+  <input name="remind_days_before" value="{{ remind }}">
+  <label>飞书 webhook（留空则不改；只存服务器 0600 文件，不进数据库）</label>
+  <input name="feishu_webhook" type="password" value="" placeholder="{{ webhook_masked if webhook_set else '尚未配置' }}" autocomplete="off">
+  {% if webhook_set %}
+  <label><input type="checkbox" name="clear_webhook"> 清除已保存的 webhook</label>
+  {% endif %}
+  <label>提醒邮箱（到期提醒的收件地址，默认走 wq 通道到 QQ）</label>
+  <input name="notify_email" type="email" value="{{ notify_email }}">
+  <div class="meta">邮件通道：{{ '已配置' if mail_configured else '未配置' }}（经 alert-relay → mailapi/Resend 发出，发件 noreply@zin7.de）</div>
+  <div class="actions">
+    <button class="btn primary" type="submit">保存设置</button>
+  </div>
+</form>
+
+<h2>日历订阅</h2>
+<div class="card">
+  <div class="meta">把下面链接加到日历应用即可订阅续费日（token 仅你可见，泄露后可在数据库里更换）。</div>
+  <div style="word-break:break-all; font-size:13px; margin-top:6px;">{{ ics_url }}</div>
+</div>
+
+<form method="post" action="{{ url_for('settings_test') }}">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+  <button class="btn" type="submit">发送测试提醒</button>
+</form>
+<form method="post" action="{{ url_for('settings_test_email') }}">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+  <button class="btn" type="submit">发送测试邮件</button>
+</form>
+
+<h2>最近通知记录</h2>
+{% if logs %}
+{% for l in logs %}
+<div class="card">
+  <div class="row"><span class="name">{{ l.kind }}</span><span class="badge">{{ l.status }}</span></div>
+  <div class="meta">{{ l.message }}</div>
+  <div class="meta">{{ l.created_at }}</div>
+</div>
+{% endfor %}
+{% else %}
+<p class="muted">暂无通知记录。每天 09:00（UTC）定时扫描到期提醒。</p>
+{% endif %}
+{% endblock %}

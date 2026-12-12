@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% block title %}订阅{% endblock %}
+{% block content %}
+<div class="actions" style="margin-top:0">
+  <a class="btn primary" href="{{ url_for('sub_form') }}">＋ 添加订阅</a>
+  <a class="btn {{ 'primary' if filter == 'all' else '' }}" href="{{ url_for('sub_list', filter='all') }}">全部</a>
+  <a class="btn {{ 'primary' if filter == 'active' else '' }}" href="{{ url_for('sub_list', filter='active') }}">在用</a>
+  <a class="btn {{ 'primary' if filter == 'soon' else '' }}" href="{{ url_for('sub_list', filter='soon') }}">临近</a>
+  <a class="btn {{ 'primary' if filter == 'expired' else '' }}" href="{{ url_for('sub_list', filter='expired') }}">已过期</a>
+</div>
+<p class="muted">共 {{ count }} 条，按续费日排序。</p>
+{% for cat, items in grouped.items() %}
+<h2>{{ cat }}</h2>
+{% for s in items %}
+<div class="card">
+  <div class="row">
+    <span class="name">{{ s.name }}</span>
+    {% if s.item_type == 'quota' %}<span class="badge">额度</span>{% endif %}
+    {% if s.days_left is none %}<span class="badge">无日期</span>
+    {% elif s.days_left < 0 %}<span class="badge expired">已过期 {{ -s.days_left }} 天</span>
+    {% elif s.days_left <= 7 %}<span class="badge soon">剩 {{ s.days_left }} 天</span>
+    {% else %}<span class="badge ok">剩 {{ s.days_left }} 天</span>{% endif %}
+  </div>
+  {% if s.item_type == 'quota' %}
+  <div class="meta">额度 · 余 {{ '%g'|format(s.balance) }} {{ s.balance_unit }} · 每月 {{ '%g'|format(s.monthly_consumption) }} {{ s.balance_unit }} · 预计 {{ s.eff_date or '—' }} 用完{% if not s.is_active %} · 已停用{% endif %}</div>
+  {% else %}
+  <div class="meta">{{ s.plan }} · {{ s.amount }} {{ s.currency }} · {{ s.eff_date or '—' }}{% if not s.is_active %} · 已停用{% endif %}</div>
+  {% endif %}
+  {% if s.remark %}<div class="meta">{{ s.remark }}</div>{% endif %}
+  <div class="actions">
+    <a class="btn" href="{{ url_for('sub_form', sid=s.id) }}">编辑</a>
+    {% if s.billing_type == 'recurring' %}
+    <form class="inline" method="post" action="{{ url_for('sub_renew', sid=s.id) }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <input type="hidden" name="mode" value="due">
+      <button class="btn" type="submit">续费（按到期日）</button>
+    </form>
+    <form class="inline" method="post" action="{{ url_for('sub_renew', sid=s.id) }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <input type="hidden" name="mode" value="today">
+      <button class="btn" type="submit">续费（从今天起）</button>
+    </form>
+    {% endif %}
+    <form class="inline" method="post" action="{{ url_for('sub_delete', sid=s.id) }}" onsubmit="return confirm('确定删除「{{ s.name }}」吗？')">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <button class="btn danger" type="submit">删除</button>
+    </form>
+  </div>
+</div>
+{% endfor %}
+{% else %}
+<p class="muted">没有订阅。点「＋ 添加订阅」新建。</p>
+{% endfor %}
+{% endblock %}

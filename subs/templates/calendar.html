@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}日历{% endblock %}
+{% block content %}
+<h2>续费日历</h2>
+{% for m in months %}
+<h3>{{ m.label }}</h3>
+{% if m.days %}
+{% for d, items in m.days %}
+<div class="card">
+  <div class="row"><span class="name">{{ d }}</span><span class="badge">{{ items|length }} 个</span></div>
+  {% for s in items %}
+  <div class="meta">{{ s.name }} · {{ s.amount }} {{ s.currency }}{% if s.plan %} · {{ s.plan }}{% endif %}</div>
+  {% endfor %}
+</div>
+{% endfor %}
+{% else %}
+<p class="muted">本月无续费。</p>
+{% endif %}
+{% endfor %}
+<p class="muted">在「设置」里可以拿到 .ics 订阅链接，加到手机日历。</p>
+{% endblock %}
