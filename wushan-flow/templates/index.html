@@ -1,0 +1,359 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>巫山客流趋势（7/14天）</title>
+<style>
+  :root { color-scheme: light dark; --border: #d5d8dc; --muted: #7f8c8d; --card-bg: transparent; --row-hi: rgba(36, 113, 163, 0.1); }
+  @media (prefers-color-scheme: dark) { :root { --border: #3a3f44; --muted: #9aa0a6; --row-hi: rgba(93, 173, 226, 0.16); } }
+  body { max-width: 960px; margin: 0 auto; padding: 16px; font-family: system-ui, -apple-system, sans-serif; line-height: 1.5; }
+  h1 { font-size: 1.4rem; margin: 0 0 4px; }
+  h2 { font-size: 1.08rem; margin: 0 0 8px; }
+  .muted { color: var(--muted); font-size: .85rem; }
+  .banner { padding: 10px 12px; border-radius: 8px; margin: 10px 0; font-size: .92rem; }
+  .banner-red { background: #fdecea; color: #a93226; border: 1px solid #e6b0aa; }
+  .card { border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; margin: 12px 0; background: var(--card-bg); }
+  .head-bar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 8px; }
+  .tabs { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+  .tab { padding: 6px 14px; border: none; background: transparent; cursor: pointer; font-size: .92rem; color: inherit; }
+  .tab.active { background: #2471a3; color: #fff; font-weight: 600; }
+  .legend { font-size: .86rem; color: var(--muted); margin: 4px 0 6px; display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+  .legend i { display: inline-block; width: 14px; height: 10px; vertical-align: middle; margin-right: 4px; border-radius: 2px; }
+  .legend i.dash { height: 0; border-top: 2px dashed; background: transparent !important; }
+  .chart-wrap { width: 100%; overflow-x: auto; }
+  svg text { font-size: 11px; fill: var(--muted); }
+  table { width: 100%; border-collapse: collapse; font-size: .9rem; }
+  th, td { border-bottom: 1px solid var(--border); padding: 7px 6px; text-align: left; white-space: nowrap; }
+  th { color: var(--muted); font-weight: 600; font-size: .84rem; }
+  tr.day-row { cursor: pointer; }
+  tr.day-row:hover { background: var(--row-hi); }
+  tr.day-row.selected { background: var(--row-hi); font-weight: 600; }
+  .badge { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: .78rem; color: #fff; font-weight: 600; }
+  .tag { display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: .76rem; border: 1px solid var(--border); color: var(--muted); }
+  .tag-wk { border-color: #e67e22; color: #e67e22; }
+  .tag-rain { border-color: #2980b9; color: #2980b9; }
+  .btn { padding: 8px 14px; font-size: .92rem; border-radius: 8px; border: 1px solid var(--border); background: transparent; color: inherit; cursor: pointer; min-height: 38px; }
+  .btn:disabled { opacity: .5; cursor: not-allowed; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin: 10px 0; }
+  input[type=email], select { padding: 8px 10px; font-size: .92rem; border-radius: 8px; border: 1px solid var(--border); background: transparent; color: inherit; }
+  details { border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; margin: 8px 0; }
+  details details { border: none; border-top: 1px solid var(--border); border-radius: 0; padding: 6px 0 0; margin: 6px 0 0; }
+  summary { cursor: pointer; font-weight: 600; font-size: .96rem; min-height: 34px; display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+  summary span { font-weight: 400; color: var(--muted); font-size: .85rem; }
+  .table-scroll { width: 100%; overflow-x: auto; }
+  .kpi-row { display: flex; gap: 18px; flex-wrap: wrap; margin: 6px 0 10px; font-size: .95rem; }
+  .kpi-row b { font-size: 1.15rem; }
+</style>
+</head>
+<body>
+<h1>巫山客流趋势</h1>
+<p class="muted">按自然日统计 12306 全天进站（来巫山）与出站（离巫山）余票紧缺度，估算人数已按天气修正。近 7 天 4 城全查（渝/蓉/汉/宜），第 8–14 天东西双门户看趋势。</p>
+
+{% if stale %}
+<div class="banner banner-red">数据可能已过期：最近成功采集于 {{ last_crawl or '从未采集' }}（超过 12 小时未更新），请检查 shoc 定时任务或 hwd API。</div>
+{% endif %}
+
+<div class="card">
+  <div class="head-bar">
+    <h2>未来每日进出趋势</h2>
+    <div class="tabs">
+      <button class="tab active" id="tab7" onclick="setRange(7)">近 7 天</button>
+      <button class="tab" id="tab14" onclick="setRange(14)">近 14 天</button>
+    </div>
+  </div>
+  <div class="legend">
+    <span><i style="background:#2471a3"></i>进站（来巫山）</span>
+    <span><i style="background:#e67e22"></i>出站（离巫山）</span>
+    <span>最近采集：{{ last_crawl or '暂无' }}</span>
+  </div>
+  <div class="chart-wrap">
+    <svg id="horizonSvg" width="900" height="230" viewBox="0 0 900 230" role="img" aria-label="未来每日进出趋势柱状图"></svg>
+  </div>
+  <div class="table-scroll">
+    <table>
+      <thead>
+        <tr>
+          <th>日期</th>
+          <th>进站分（紧/总）</th>
+          <th>出站分（紧/总）</th>
+          <th>态势</th>
+          <th>等级</th>
+          <th>精度</th>
+        </tr>
+      </thead>
+      <tbody id="horizonBody"></tbody>
+    </table>
+  </div>
+  <p class="muted" style="margin-bottom:0">点击任意日期行或柱子，即可在下方查看该日从提前 14 天到当天的售票爬坡曲线及分城市车次明细。</p>
+</div>
+
+<div class="card" id="dayPanel">
+  <div class="head-bar">
+    <h2 id="dayTitle">单日爬坡与明细：{{ day_detail.target_date }}（{{ day_detail.weekday }}）</h2>
+    <div class="row" style="margin:0">
+      <label class="muted" for="dateSelect">切换/回溯日期</label>
+      <select id="dateSelect" onchange="loadDay(this.value)">
+        {% for d in horizon %}
+        <option value="{{ d.target_date }}" {% if d.target_date == selected_day %}selected{% endif %}>{{ d.target_date }}（{{ d.weekday }}）</option>
+        {% endfor %}
+        {% set h_set = horizon | map(attribute='target_date') | list %}
+        {% for hd in available_dates %}
+          {% if hd not in h_set %}
+          <option value="{{ hd }}" {% if hd == selected_day %}selected{% endif %}>{{ hd }}（历史）</option>
+          {% endif %}
+        {% endfor %}
+      </select>
+    </div>
+  </div>
+
+  <div id="dayKpi" class="kpi-row"></div>
+
+  <div class="legend">
+    <span><i style="background:#2471a3"></i>该日进站</span>
+    <span><i style="background:#e67e22"></i>该日出站</span>
+    <span><i class="dash" style="border-color:#2471a3"></i>上周同星期进站</span>
+    <span><i class="dash" style="border-color:#e67e22"></i>上周同星期出站</span>
+  </div>
+  <div class="chart-wrap">
+    <svg id="progSvg" width="900" height="220" viewBox="0 0 900 220" role="img" aria-label="单日售票爬坡曲线"></svg>
+  </div>
+  <p class="muted">横轴为提前天数（T-14 → T-0），越临近发车分数越高属正常现象；对比虚线（上周同星期同提前量）可快速判断该日是否异常偏挤。</p>
+
+  <div id="trainDetails"></div>
+</div>
+
+<div class="card">
+  <div class="row" style="margin-top:0">
+    <button class="btn" id="btnNear" onclick="doCollect({mode:'near'})">手动采集近 3 天（4城）</button>
+    <span id="collectMsg" class="muted"></span>
+  </div>
+</div>
+
+<p class="muted">说明：余票紧缺分 0–100（双无 100 / 二等无 75 / 余 1–20 张 40 / 有票 0），按真实始发终到站加权（巫山始发终到或 C 字头 1.5、川渝鄂西区域车 1.2、跨省过路长途车 0.7）。估算人数已按 Open-Meteo 天气预报修正（降水越大折损越多）。等级按实际人数定：估算到达/出发峰值对平日基线（约2500人/天）的倍数，1.1倍起为中、1.5倍起为高、2倍起为极高——加开车次后票变好买，但实际来的人只增不减，景区承载才是约束。紧缺分只作票务信号参考。运力占用 = 逐车估算人数（100分550/75分420/40分280/0分90，按巫山站日均到发约5000人次的官方基线校准）÷ 总运力（趟数×550座）。</p>
+
+<script id="horizonData" type="application/json">{{ horizon | tojson }}</script>
+<script id="dayDetailData" type="application/json">{{ day_detail | tojson }}</script>
+<script id="levelColors" type="application/json">{{ level_color | tojson }}</script>
+<script>
+const HORIZON = JSON.parse(document.getElementById('horizonData').textContent || '[]');
+const LEVEL_COLOR = JSON.parse(document.getElementById('levelColors').textContent || '{}');
+let currentRange = 7;
+let selectedDay = {{ selected_day | tojson }};
+let currentDetail = JSON.parse(document.getElementById('dayDetailData').textContent || '{}');
+
+function setRange(n) {
+  currentRange = n;
+  document.getElementById('tab7').classList.toggle('active', n === 7);
+  document.getElementById('tab14').classList.toggle('active', n === 14);
+  renderHorizon();
+}
+
+function renderHorizon() {
+  const rows = HORIZON.slice(0, currentRange);
+  drawHorizonChart(rows);
+  const tb = document.getElementById('horizonBody');
+  tb.innerHTML = rows.map(d => {
+    const cls = 'day-row' + (d.target_date === selectedDay ? ' selected' : '');
+    const wk = d.is_weekend ? ' <span class="tag tag-wk">' + d.weekday + '</span>' : ' <span class="muted">' + d.weekday + '</span>';
+    const inStr = d.in_score != null ? ('<b>' + d.in_score + '</b> <span class="muted">(' + d.in_tight + '/' + d.in_trains + ')</span>') : '—';
+    const outStr = d.out_score != null ? ('<b>' + d.out_score + '</b> <span class="muted">(' + d.out_tight + '/' + d.out_trains + ')</span>') : '—';
+    const col = LEVEL_COLOR[d.level] || '#7f8c8d';
+    const sc = d.scope === 'full' ? '4城' : '门户';
+    return '<tr class="' + cls + '" onclick="loadDay(\'' + d.target_date + '\')">'
+      + '<td>' + d.short_date + wk + '</td>'
+      + '<td>' + inStr + '</td>'
+      + '<td>' + outStr + '</td>'
+      + '<td>' + d.balance + '</td>'
+      + '<td><span class="badge" style="background:' + col + '">' + d.level + '</span></td>'
+      + '<td><span class="tag">' + sc + '</span></td>'
+      + '</tr>';
+  }).join('');
+}
+
+function drawHorizonChart(rows) {
+  const svg = document.getElementById('horizonSvg');
+  const W = 900, H = 230, PL = 36, PR = 12, PT = 16, PB = 52;
+  const chartW = W - PL - PR, chartH = H - PT - PB;
+  const Y = v => PT + (1 - Math.max(0, Math.min(100, v)) / 100) * chartH;
+  let s = '';
+  [0, 25, 50, 75, 100].forEach(v => {
+    const y = Y(v).toFixed(1);
+    s += '<line x1="' + PL + '" y1="' + y + '" x2="' + (W - PR) + '" y2="' + y + '" stroke="var(--border)" stroke-width="1"/>';
+    s += '<text x="' + (PL - 6) + '" y="' + (Y(v) + 4).toFixed(1) + '" text-anchor="end">' + v + '</text>';
+  });
+  const step = chartW / Math.max(1, rows.length);
+  const bw = Math.min(22, Math.max(8, step * 0.34));
+  rows.forEach((d, i) => {
+    const cx = PL + step * (i + 0.5);
+    if (d.target_date === selectedDay) {
+      s += '<rect x="' + (PL + step * i + 2).toFixed(1) + '" y="' + PT + '" width="' + (step - 4).toFixed(1) + '" height="' + chartH + '" fill="var(--row-hi)" rx="4"/>';
+    }
+    const gStart = '<g style="cursor:pointer" onclick="loadDay(\'' + d.target_date + '\')">';
+    let g = gStart;
+    if (d.in_score != null) {
+      const y = Y(d.in_score);
+      g += '<rect x="' + (cx - bw - 1).toFixed(1) + '" y="' + y.toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + Math.max(1, Y(0) - y).toFixed(1) + '" fill="#2471a3" rx="2"/>';
+      if (rows.length <= 7) g += '<text x="' + (cx - bw / 2 - 1).toFixed(1) + '" y="' + (y - 3).toFixed(1) + '" text-anchor="middle">' + Math.round(d.in_score) + '</text>';
+    }
+    if (d.out_score != null) {
+      const y = Y(d.out_score);
+      g += '<rect x="' + (cx + 1).toFixed(1) + '" y="' + y.toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + Math.max(1, Y(0) - y).toFixed(1) + '" fill="#e67e22" rx="2"/>';
+      if (rows.length <= 7) g += '<text x="' + (cx + bw / 2 + 1).toFixed(1) + '" y="' + (y - 3).toFixed(1) + '" text-anchor="middle">' + Math.round(d.out_score) + '</text>';
+    }
+    const lblCol = d.is_weekend ? '#e67e22' : 'var(--muted)';
+    g += '<text x="' + cx.toFixed(1) + '" y="' + (H - 34) + '" text-anchor="middle" style="fill:' + lblCol + '">' + d.short_date + '</text>';
+    g += '<text x="' + cx.toFixed(1) + '" y="' + (H - 20) + '" text-anchor="middle" style="fill:' + lblCol + '">' + d.weekday + '</text>';
+    g += '</g>';
+    s += g;
+  });
+  svg.innerHTML = s;
+}
+
+function renderDayDetail(detail) {
+  currentDetail = detail;
+  selectedDay = detail.target_date;
+  document.getElementById('dayTitle').textContent = '单日爬坡与明细：' + detail.target_date + '（' + detail.weekday + '）';
+  const sel = document.getElementById('dateSelect');
+  if (sel) sel.value = detail.target_date;
+
+  const kpi = document.getElementById('dayKpi');
+  const lt = detail.latest;
+  let kpiHtml = '';
+  if (lt) {
+    const col = LEVEL_COLOR[lt.level] || '#7f8c8d';
+    kpiHtml += '<div>等级 <span class="badge" style="background:' + col + '">' + lt.level + '</span></div>';
+    kpiHtml += '<div>进站 <b>' + (lt.in_score != null ? lt.in_score : '—') + '</b> <span class="muted">(' + lt.in_tight + '/' + lt.in_trains + '趟紧)</span></div>';
+  if (lt.in_cap_ratio != null) kpiHtml += '<div>进站运力占用 <b>' + lt.in_cap_ratio + '%</b> <span class="muted">(估算 ' + lt.in_est + ' 人 / ' + lt.in_trains + ' 趟)</span></div>';
+  if (lt.out_cap_ratio != null) kpiHtml += '<div>出站运力占用 <b>' + lt.out_cap_ratio + '%</b> <span class="muted">(估算 ' + lt.out_est + ' 人 / ' + lt.out_trains + ' 趟)</span></div>';
+    kpiHtml += '<div>出站 <b>' + (lt.out_score != null ? lt.out_score : '—') + '</b> <span class="muted">(' + lt.out_tight + '/' + lt.out_trains + '趟紧)</span></div>';
+    kpiHtml += '<div class="muted">最新采集：' + lt.crawl_time + '（' + (lt.scope === 'full' ? '4城' : '门户') + '）</div>';
+  } else {
+    kpiHtml += '<div class="muted">该日暂无 12306 采集记录。</div>';
+  }
+  kpi.innerHTML = kpiHtml;
+
+  drawProgressionChart(detail.history || [], detail.prev_week || []);
+  renderTrainTables(detail.inbound_cities || [], detail.outbound_cities || []);
+  renderHorizon();
+}
+
+function drawProgressionChart(hist, prev) {
+  const svg = document.getElementById('progSvg');
+  const W = 900, H = 220, PL = 36, PR = 18, PT = 14, PB = 28;
+  const chartW = W - PL - PR, chartH = H - PT - PB;
+  if (!hist.length && !prev.length) {
+    svg.innerHTML = '<text x="16" y="30">该日暂无历史采集曲线，运行几轮定时采集后会自动生成。</text>';
+    return;
+  }
+  const allLeads = hist.map(r => r.lead_days).concat(prev.map(r => r.lead_days));
+  const maxL = Math.max(7, ...allLeads);
+  const minL = Math.min(0, ...allLeads);
+  const span = Math.max(1, maxL - minL);
+  // 横轴从左到右：T-maxL -> T-0（越往右越临近发车）
+  const X = lead => PL + ((maxL - lead) / span) * chartW;
+  const Y = v => PT + (1 - Math.max(0, Math.min(100, v)) / 100) * chartH;
+
+  let s = '';
+  [0, 25, 50, 75, 100].forEach(v => {
+    const y = Y(v).toFixed(1);
+    s += '<line x1="' + PL + '" y1="' + y + '" x2="' + (W - PR) + '" y2="' + y + '" stroke="var(--border)" stroke-width="1"/>';
+    s += '<text x="' + (PL - 6) + '" y="' + (Y(v) + 4).toFixed(1) + '" text-anchor="end">' + v + '</text>';
+  });
+  for (let l = maxL; l >= minL; l -= (maxL > 10 ? 2 : 1)) {
+    const x = X(l).toFixed(1);
+    s += '<text x="' + x + '" y="' + (H - 8) + '" text-anchor="middle">T-' + l + '</text>';
+  }
+
+  function poly(rows, key, color, dashed) {
+    const pts = rows.filter(r => r[key] != null).map(r => [X(r.lead_days), Y(r[key])]);
+    if (!pts.length) return '';
+    let out = '';
+    if (pts.length >= 2) {
+      out += '<polyline points="' + pts.map(p => p[0].toFixed(1) + ',' + p[1].toFixed(1)).join(' ')
+        + '" fill="none" stroke="' + color + '" stroke-width="' + (dashed ? 1.5 : 2.2) + '"'
+        + (dashed ? ' stroke-dasharray="5,4" opacity="0.7"' : '') + '/>';
+    }
+    if (!dashed) {
+      pts.forEach(p => { out += '<circle cx="' + p[0].toFixed(1) + '" cy="' + p[1].toFixed(1) + '" r="3.2" fill="' + color + '"/>'; });
+    }
+    return out;
+  }
+
+  s += poly(prev, 'in_score', '#2471a3', true);
+  s += poly(prev, 'out_score', '#e67e22', true);
+  s += poly(hist, 'in_score', '#2471a3', false);
+  s += poly(hist, 'out_score', '#e67e22', false);
+  svg.innerHTML = s;
+}
+
+const KIND_ZH = {local: '短途/始发', regional: '区域', transit: '过路'};
+
+function renderTrainTables(inCities, outCities) {
+  const box = document.getElementById('trainDetails');
+  const blocks = [
+    ['进站明细（各地 → 巫山）', inCities],
+    ['出站明细（巫山 → 各地）', outCities],
+  ];
+  let html = '';
+  blocks.forEach(([title, cities]) => {
+    if (!cities.length) return;
+    const totalT = cities.reduce((a, c) => a + c.trains, 0);
+    const totalTight = cities.reduce((a, c) => a + c.tight, 0);
+    html += '<details><summary>' + title + ' <span>' + totalT + ' 趟 · 紧张 ' + totalTight + ' 趟</span></summary>';
+    cities.forEach(c => {
+      html += '<details><summary>' + c.city + ' <span>' + c.trains + ' 趟 · 紧张 ' + c.tight + ' 趟 · 均分 ' + (c.avg != null ? c.avg : '—') + '</span></summary>';
+      html += '<div class="table-scroll"><table><tr><th>车次</th><th>类型</th><th>出发</th><th>到达</th><th>二等</th><th>一等</th><th>紧缺分</th></tr>';
+      c.list.forEach(t => {
+        html += '<tr><td>' + t.train_no + '</td><td><span class="tag">' + (KIND_ZH[t.kind] || t.kind || '') + '</span></td>'
+          + '<td>' + (t.dep_time || '') + '</td><td>' + (t.arr_time || '') + '</td>'
+          + '<td>' + (t.second_raw || '') + '</td><td>' + (t.first_raw || '') + '</td>'
+          + '<td>' + t.score + '</td></tr>';
+      });
+      html += '</table></div></details>';
+    });
+    html += '</details>';
+  });
+  box.innerHTML = html;
+}
+
+async function loadDay(dateStr) {
+  if (!dateStr) return;
+  try {
+    const r = await fetch('api/day/' + encodeURIComponent(dateStr));
+    const d = await r.json();
+    if (d.ok) renderDayDetail(d);
+  } catch (e) {
+    console.error(e);
+  }
+}
+
+async function doCollect(payload) {
+  const b1 = document.getElementById('btnNear');
+  const m = document.getElementById('collectMsg');
+  b1.disabled = true;
+  m.textContent = '采集中（约 5–6 分钟），请稍候…';
+  try {
+    const r = await fetch('api/collect', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload),
+    });
+    const d = await r.json();
+    if (d.ok) {
+      m.textContent = '完成：采了 ' + d.days + ' 天，共 ' + d.total_trains + ' 趟车';
+      setTimeout(() => location.reload(), 800);
+    } else {
+      m.textContent = '失败：' + (d.error || r.status);
+    }
+  } catch (e) {
+    m.textContent = '失败：' + e.message;
+  }
+  b1.disabled = false;
+}
+
+
+renderDayDetail(currentDetail);
+</script>
+</body>
+</html>
