@@ -25,3 +25,11 @@ id_ed25519*
 # 2026-11-08 jinghua: bak files and corpus stay out of the code repo
 **/*.bak-*
 beastlib/seed/
+
+# 2026-12-12 backlog clear: tokens and data symlinks stay out
+**/*_token.py
+esp-behavior/config/source.yaml
+bookcompanion/books
+bookcompanion/import.html
+bookcompanion/import-v1.html
+zipview/
