@@ -1,0 +1,1220 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>AI 应用生成器控制台 — ai.shoc.zin7.de</title>
+  <style>
+    :root {
+      --bg: #f5f6f8;
+      --surface: #ffffff;
+      --border: #e2e5ea;
+      --text: #181c24;
+      --muted: #646c7a;
+      --accent: #2563eb;
+      --accent-hover: #1d4ed8;
+      --ok: #15803d;
+      --danger: #dc2626;
+      --radius: 10px;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+      font-size: 14px;
+      color: var(--text);
+      background: var(--bg);
+      line-height: 1.5;
+    }
+    /* 顶部导航：紧凑项目切换器 + 新建按钮 */
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      background: rgba(255, 255, 255, 0.92);
+      backdrop-filter: blur(8px);
+      border-bottom: 1px solid var(--border);
+      padding: 10px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-width: 0;
+    }
+    .brand-title {
+      font-weight: 700;
+      font-size: 15px;
+      white-space: nowrap;
+    }
+    .switcher { position: relative; }
+    .switcher-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 12px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      cursor: pointer;
+      font-size: 13px;
+      color: var(--text);
+      min-width: 210px;
+      justify-content: space-between;
+    }
+    .switcher-btn:hover { border-color: #b8c0cc; }
+    .switcher-menu {
+      position: absolute;
+      top: calc(100% + 6px);
+      left: 0;
+      width: 320px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.12);
+      padding: 8px;
+      z-index: 40;
+    }
+    .switcher-menu input {
+      width: 100%;
+      padding: 7px 10px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-size: 13px;
+      margin-bottom: 6px;
+    }
+    .switcher-list {
+      max-height: 300px;
+      overflow-y: auto;
+    }
+    .switcher-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+      gap: 8px;
+    }
+    .switcher-item:hover { background: var(--bg); }
+    .switcher-item.active { background: #eff6ff; color: var(--accent); font-weight: 600; }
+
+    /* 主内容区：单栏居中，聚焦当前项目 */
+    main {
+      max-width: 860px;
+      margin: 22px auto 48px;
+      padding: 0 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px 20px;
+    }
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
+      flex-wrap: wrap;
+    }
+    .card-title {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 500;
+      background: #eef1f5;
+      color: var(--muted);
+    }
+    .badge.app { background: #dbeafe; color: #1d4ed8; }
+    .badge.stable { background: #dcfce7; color: #15803d; }
+
+    /* 表单与按钮 */
+    .field { margin-bottom: 14px; }
+    .field-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+    @media (max-width: 640px) { .field-row { grid-template-columns: 1fr; } }
+    label {
+      display: block;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+      margin-bottom: 5px;
+    }
+    input[type="text"], input[type="number"], textarea, select {
+      width: 100%;
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      font-size: 13px;
+      font-family: inherit;
+      background: #fff;
+      color: var(--text);
+    }
+    textarea { resize: vertical; }
+    textarea.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+    input:focus, textarea:focus, select:focus { outline: 2px solid #bfdbfe; border-color: var(--accent); }
+
+    /* 分段档位切换，告别截断的下拉框 */
+    .segmented {
+      display: inline-flex;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 3px;
+      gap: 3px;
+    }
+    .segmented button {
+      border: none;
+      background: transparent;
+      padding: 6px 14px;
+      border-radius: 6px;
+      font-size: 13px;
+      color: var(--muted);
+      cursor: pointer;
+    }
+    .segmented button.active {
+      background: #fff;
+      color: var(--text);
+      font-weight: 600;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+    }
+
+    .actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    button.btn {
+      padding: 8px 14px;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      background: #fff;
+      color: var(--text);
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    button.btn:hover { background: var(--bg); }
+    button.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    button.btn.primary:hover { background: var(--accent-hover); }
+    button.btn.ok { background: var(--ok); border-color: var(--ok); color: #fff; }
+    button.btn.danger { color: var(--danger); border-color: #fecaca; background: #fff; }
+    button.btn.danger:hover { background: #fef2f2; }
+    button.btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    .status {
+      margin-top: 12px;
+      padding: 10px 12px;
+      border-radius: 7px;
+      font-size: 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      background: #111827;
+      color: #e5e7eb;
+      white-space: pre-wrap;
+      max-height: 200px;
+      overflow-y: auto;
+    }
+    .status.error { background: #450a0a; color: #fecaca; }
+
+    details.advanced {
+      border-top: 1px solid var(--border);
+      padding-top: 12px;
+      margin-top: 12px;
+    }
+    details.advanced summary {
+      cursor: pointer;
+      font-size: 13px;
+      color: var(--muted);
+      font-weight: 500;
+      user-select: none;
+    }
+
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { border-bottom: 1px solid var(--border); padding: 8px 6px; text-align: left; }
+    th { font-size: 12px; color: var(--muted); font-weight: 600; }
+    .hidden { display: none !important; }
+    .muted { color: var(--muted); font-size: 12px; }
+    .tablewrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+
+    /* 任务进度与历史（v3 异步任务系统） */
+    .bar { height: 10px; border-radius: 5px; background: #e5e7eb; overflow: hidden; margin: 8px 0; }
+    .barfill { height: 100%; width: 0%; background: var(--accent); border-radius: 5px; transition: width .4s; }
+    .stage { font-size: 14px; }
+    .taskitem { border-top: 1px solid var(--border); padding: 10px 0; font-size: 14px; }
+    .taskitem:first-child { border-top: 0; }
+    .taskprompt { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+    .taskmeta { color: var(--muted); font-size: 13px; margin-top: 2px; }
+    .cost { color: var(--muted); font-size: 13px; margin-top: 6px; }
+    .openlink { font-size: 13px; }
+    .ok-text { color: var(--ok); }
+    .err-text { color: var(--danger); }
+
+    /* 移动端适配（手机是主要使用场景） */
+    @media (max-width: 768px) {
+      body { font-size: 15px; }
+      header { flex-wrap: wrap; padding: 10px 12px; }
+      .brand { flex: 1; min-width: 0; }
+      .brand-title { font-size: 14px; }
+      .switcher { flex: 1; min-width: 0; display: flex; }
+      .switcher-btn { min-width: 0; flex: 1; }
+      .switcher-menu { width: min(320px, 92vw); }
+      main { margin: 14px auto 40px; padding: 0 12px; }
+      .card { padding: 14px; }
+      .field-row { grid-template-columns: 1fr; }
+      button.btn { min-height: 44px; padding: 10px 16px; font-size: 15px; }
+      .segmented button { min-height: 44px; padding: 8px 14px; font-size: 14px; }
+      input[type="text"], input[type="number"], textarea, select { font-size: 16px; padding: 10px 12px; min-height: 44px; }
+      table { font-size: 13px; min-width: 520px; }
+    }
+  </style>
+</head>
+<body>
+
+<header>
+  <div class="brand">
+    <span class="brand-title">aigen</span>
+    <div class="switcher" id="projectSwitcher">
+      <button class="switcher-btn" id="switcherTrigger" onclick="toggleSwitcher(event)">
+        <span id="switcherLabel">选择项目…</span>
+        <span>▾</span>
+      </button>
+      <div class="switcher-menu hidden" id="switcherMenu">
+        <input id="switcherSearch" type="text" placeholder="搜索项目 slug…" oninput="renderSwitcherList()">
+        <div class="switcher-list" id="switcherList"></div>
+      </div>
+    </div>
+  </div>
+  <div class="actions">
+    <button class="btn" onclick="togglePricingPanel()">⚙️ 定价</button>
+    <button class="btn primary" onclick="enterNewMode()">+ 新建项目</button>
+  </div>
+</header>
+
+<main>
+  <!-- 定价设置 -->
+  <section id="pricingPanel" class="card hidden">
+    <div class="card-header">
+      <h2 class="card-title">定价设置（成本按此折算，存服务端）</h2>
+    </div>
+    <div class="field-row">
+      <div>
+        <label>输入价（美元 / 1M tokens）</label>
+        <input id="priceInput" type="number" step="0.01" min="0">
+      </div>
+      <div>
+        <label>输出价（美元 / 1M tokens）</label>
+        <input id="priceOutput" type="number" step="0.01" min="0">
+      </div>
+      <div>
+        <label>美元 → 人民币汇率</label>
+        <input id="priceRate" type="number" step="0.01" min="0">
+      </div>
+    </div>
+    <div class="actions">
+      <button class="btn primary" onclick="savePricing()">保存定价</button>
+      <span id="pricingMsg" class="muted"></span>
+    </div>
+    <div class="muted" style="margin-top:8px;">默认按 OpenRouter 同类 Flash 模型估算，可自行修改。成本由前端按当前定价现算，改完立即重算，不用重新生成。</div>
+  </section>
+
+  <!-- 1. 核心工作卡片：新建 OR 迭代当前项目 -->
+  <section class="card">
+    <div class="card-header">
+      <h2 class="card-title" id="workTitle">新建项目</h2>
+      <div class="actions hidden" id="existingHeaderActions">
+        <button class="btn" onclick="openTempPreview()">新标签页预览</button>
+        <a id="liveUrlLink" class="btn hidden" target="_blank" rel="noopener" style="text-decoration:none;">打开正式页</a>
+        <button id="btnMarkStable" class="btn ok hidden" onclick="publishStable()">标记稳定</button>
+        <button class="btn danger" onclick="deleteCurrentProject()">删除项目</button>
+      </div>
+    </div>
+
+    <!-- 新建模式专用：Slug + 档位 -->
+    <div id="newProjectMeta">
+      <div class="field-row">
+        <div>
+          <label for="slugInput">项目标识 (Slug)</label>
+          <input id="slugInput" type="text" placeholder="小写字母、数字、单连字符，如 my-books">
+        </div>
+        <div>
+          <label>应用档位</label>
+          <div class="segmented" id="tierSegmented">
+            <button type="button" data-tier="html" class="active" onclick="setTier('html')">HTML 页面</button>
+            <button type="button" data-tier="app" onclick="setTier('app')">App 应用（带数据）</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 主输入框：新建时是需求描述，已有项目时直接输入新要求重跑 -->
+    <div class="field">
+      <label id="promptLabel" for="promptInput">需求描述</label>
+      <textarea id="promptInput" rows="4" placeholder="描述你想生成的页面或应用…"></textarea>
+    </div>
+
+    <!-- 主操作区：只保留真正需要的动作 -->
+    <div class="actions">
+      <!-- HTML 档或已有 App 档：直接一键重跑并自动部署 -->
+      <button id="btnRunMain" class="btn primary" onclick="runMainAction()">生成并自动部署</button>
+      <!-- App 档新建未建表时：两阶段生成 -->
+      <button id="btnGenSchema" class="btn primary hidden" onclick="generateSchema()">1. 生成数据表草稿</button>
+      <button id="btnProvision" class="btn ok hidden" onclick="provisionSchema()">2. 确认建表并生成部署</button>
+    </div>
+
+    <details class="advanced">
+      <summary>高级选项（模型）</summary>
+      <div class="field" style="margin-top:10px;margin-bottom:0;max-width:420px;">
+        <label for="modelInput">模型（价格为 OpenRouter 美元/1M tokens：输入 / 输出）</label>
+        <select id="modelInput" onchange="onModelChange()">
+          <optgroup label="Gemini — Vertex（自有 GCP 额度）">
+            <option value="vertex/gemini-3.8-flash" selected>Gemini 3.8 Flash（默认）— $0.825 / $4.125</option>
+            <option value="vertex/gemini-3.7-flash">Gemini 3.7 Flash — $0.75 / $3.75</option>
+            <option value="vertex/gemini-4-carbon">Gemini 4 Carbon — $2 / $10</option>
+            <option value="vertex/gemini-4-hydrogen">Gemini 4 Hydrogen — $1.5 / $7.5</option>
+            <option value="vertex/gemini-4-argon">Gemini 4 Argon — $2 / $10</option>
+            <option value="vertex/gemini-4-neon">Gemini 4 Neon — $3 / $15</option>
+            <option value="vertex/gemini-3.5-flash">Gemini 3.5 Flash — $1.5 / $9</option>
+          </optgroup>
+          <optgroup label="GPT — aileader / volt（第三方赠金）">
+            <option value="aileader/gpt-6-astra">GPT-6 Astra（旗舰）— $10 / $50</option>
+            <option value="volt/gpt-6.2-astra">GPT-6.2 Astra — $8 / $40</option>
+            <option value="aileader/gpt-6.1-sol">GPT-6.1 Sol — $2 / $10</option>
+            <option value="aileader/gpt-6.1-terra">GPT-6.1 Terra — $1 / $5</option>
+            <option value="volt/gpt-5.4-mini">GPT-5.4 Mini — $0.75 / $4.5</option>
+          </optgroup>
+          <optgroup label="Claude — aileac（第三方赠金，间歇性 503）">
+            <option value="aileac/claude-opus-5-5">Claude Opus 5.5 — $4 / $20</option>
+            <option value="aileac/claude-sonnet-5-5">Claude Sonnet 5.5 — $2 / $10</option>
+            <option value="aileac/claude-haiku-4-5">Claude Haiku 4.5 — $1 / $5</option>
+          </optgroup>
+          <option value="__custom__">自定义模型…</option>
+        </select>
+        <input id="modelCustomInput" type="text" class="hidden" placeholder="输入中继模型 id，如 volt/gpt-6.2-sol" style="margin-top:8px;">
+        <div class="muted" style="margin-top:6px;">换高价模型后，记得在右上角 ⚙️ 定价里改成对应模型的输入/输出价，否则成本行不准。</div>
+      </div>
+    </details>
+
+    <!-- 生成进度（生成时才显示） -->
+    <div id="progressCard" class="hidden" style="border:1px solid var(--border);border-radius:8px;padding:12px;margin-top:12px;">
+      <div class="stage"><span id="stageLabel">正在调用 API 生成页面</span> <span id="stagePct" class="muted"></span></div>
+      <div class="bar"><div id="barFill" class="barfill"></div></div>
+      <div id="progressChars" class="muted">已输出 0 字符</div>
+    </div>
+    <div id="taskCost" class="cost"></div>
+    <div id="deployLink" class="muted" style="margin-top:4px;"></div>
+    <div id="statusBox" class="status hidden"></div>
+  </section>
+
+  <!-- 2. App 档 Schema 审核与数据管理（仅 App 档展示） -->
+  <section id="schemaCard" class="card hidden">
+    <div class="card-header">
+      <h2 class="card-title">数据表结构 (Schema)</h2>
+      <span class="muted" id="schemaStateHint"></span>
+    </div>
+    <div class="field">
+      <textarea id="schemaJsonInput" class="mono" rows="7" placeholder='{"tables": []}'></textarea>
+    </div>
+
+    <details class="advanced" id="schemaMaintainPanel">
+      <summary>表结构变更与数据导入/导出</summary>
+      <div style="margin-top:12px;display:flex;flex-direction:column;gap:10px;">
+        <div class="actions">
+          <span class="muted">快车道加可选字段：</span>
+          <input id="addFieldTable" type="text" style="width:120px;" placeholder="逻辑表名">
+          <input id="addFieldName" type="text" style="width:120px;" placeholder="新字段名">
+          <select id="addFieldType" style="width:110px;">
+            <option value="text">text</option>
+            <option value="number">number</option>
+            <option value="bool">bool</option>
+            <option value="date">date</option>
+            <option value="email">email</option>
+            <option value="url">url</option>
+          </select>
+          <button class="btn" onclick="fastAddField()">追加字段</button>
+        </div>
+        <div class="actions">
+          <span class="muted">破坏性重建（自动先备份）：</span>
+          <input id="exportTableName" type="text" style="width:130px;" placeholder="逻辑表名">
+          <button class="btn" onclick="exportTableJson()">导出 JSON</button>
+          <button class="btn danger" onclick="destructiveRebuild()">按上方 Schema 重建</button>
+        </div>
+        <div>
+          <label>导入 JSON 数据（自动剥离系统元字段并逐行校验）</label>
+          <textarea id="importJsonInput" class="mono" rows="3" placeholder='[{"title": "示例"}]'></textarea>
+          <div class="actions" style="margin-top:6px;">
+            <input id="importTableName" type="text" style="width:140px;" placeholder="目标逻辑表名">
+            <button class="btn" onclick="importTableJson()">导入</button>
+          </div>
+        </div>
+      </div>
+    </details>
+  </section>
+
+  <!-- 3. 当前项目专属版本历史（严格按当前选中项目隔离，新建模式隐藏） -->
+  <section id="historyCard" class="card hidden">
+    <div class="card-header">
+      <h2 class="card-title">当前项目版本历史</h2>
+      <span class="muted" id="historyScopeHint"></span>
+    </div>
+    <div class="tablewrap">
+      <table>
+        <thead>
+          <tr>
+            <th>版本</th>
+            <th>修改要求</th>
+            <th>时间</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody id="versionTableBody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- 4. 历史任务（服务端持久化，带用量成本） -->
+  <section class="card">
+    <div class="card-header">
+      <h2 class="card-title">历史任务</h2>
+      <div class="actions">
+        <button class="btn" onclick="loadHistory()">刷新</button>
+      </div>
+    </div>
+    <div class="muted" style="margin-bottom:6px;">任务保存在服务端，刷新页面也不会丢失；进行中的任务可跟进进度。</div>
+    <div id="historyList"><div class="muted">加载中…</div></div>
+  </section>
+</main>
+
+<script>
+// 自动兼容根路径与 /web/aigen/ 子路径部署；?token= 直连凭证跟随每次 API 调用
+const BASE_PATH = window.location.pathname.replace(/\/+$/, "").replace(/\/index\.html$/, "");
+const QUERY_TOKEN = new URLSearchParams(window.location.search).get("token") || "";
+const HTML_BASE = "https://html.shoc.zin7.de";
+const APP_BASE = "https://app.shoc.zin7.de";
+const DEFAULT_MODEL = "vertex/gemini-3.8-flash";
+
+function buildApiUrl(path) {
+  const full = BASE_PATH + path;
+  if (!QUERY_TOKEN) return full;
+  const sep = full.includes("?") ? "&" : "?";
+  return full + sep + "token=" + encodeURIComponent(QUERY_TOKEN);
+}
+
+let allProjects = [];
+let currentProject = null;      // null 表示新建模式
+let currentSchemaHash = "";
+let selectedTier = "html";
+let appProvisioned = false;
+let currentTaskId = "";
+let pollTimer = null;
+let pricing = { input_per_1m_usd: 0.10, output_per_1m_usd: 0.40, usd_to_cny: 7.2 };
+
+function esc(s) { return String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"); }
+function fmtTime(ts) { if (!ts) return ""; return new Date(ts * 1000).toLocaleString(); }
+
+function logStatus(msg, isError) {
+  const box = document.getElementById("statusBox");
+  box.classList.remove("hidden");
+  box.classList.toggle("error", Boolean(isError));
+  box.textContent = typeof msg === "string" ? msg : JSON.stringify(msg, null, 2);
+}
+
+function clearStatus() {
+  const box = document.getElementById("statusBox");
+  box.classList.add("hidden");
+  box.textContent = "";
+}
+
+async function api(path, opts) {
+  const resp = await fetch(buildApiUrl(path), opts);
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data.detail || ("HTTP " + resp.status));
+  return data;
+}
+
+function deployedUrlFor(project) {
+  if (!project || !project.page_ref) return "";
+  return (project.tier === "app" ? APP_BASE : HTML_BASE) + project.page_ref;
+}
+
+function deployedUrlForTask(t) {
+  if (t.url) return t.url;
+  if (!t.page_ref) return "";
+  return (t.kind === "app_page" ? APP_BASE : HTML_BASE) + t.page_ref;
+}
+
+/* ---------- 定价与成本（前端现算；任务记录只存原始 token 数） ---------- */
+
+function fmtTokensM(n) { return (Number(n || 0) / 1e6).toFixed(2); }
+/* 模型短名：只取 id 里 "/" 后的部分（如 vertex/gemini-3.8-flash -> gemini-3.8-flash），计价看这个就够。 */
+function shortModel(m) {
+  if (!m) return "";
+  const s = String(m);
+  const i = s.lastIndexOf("/");
+  return i >= 0 ? s.slice(i + 1) : s;
+}
+function calcCostCny(promptTokens, completionTokens) {
+  const c = (Number(promptTokens || 0) / 1e6 * pricing.input_per_1m_usd
+    + Number(completionTokens || 0) / 1e6 * pricing.output_per_1m_usd) * pricing.usd_to_cny;
+  return Math.round(c * 10) / 10;
+}
+function fmtCostLine(task) {
+  const pt = task.prompt_tokens || 0;
+  const ct = task.completion_tokens || 0;
+  if (!pt && !ct) return "";
+  const cost = calcCostCny(pt, ct).toFixed(1);
+  const approx = task.usage_estimated ? "约 " : "";
+  return "输入 " + fmtTokensM(pt) + "M · 输出 " + fmtTokensM(ct) + "M · " + approx + "¥" + cost;
+}
+
+async function loadPricing() {
+  try {
+    const p = await api("/gen/pricing");
+    pricing = {
+      input_per_1m_usd: Number(p.input_per_1m_usd) || 0.10,
+      output_per_1m_usd: Number(p.output_per_1m_usd) || 0.40,
+      usd_to_cny: Number(p.usd_to_cny) || 7.2,
+    };
+  } catch (e) { /* 用默认值 */ }
+  document.getElementById("priceInput").value = pricing.input_per_1m_usd;
+  document.getElementById("priceOutput").value = pricing.output_per_1m_usd;
+  document.getElementById("priceRate").value = pricing.usd_to_cny;
+}
+
+function togglePricingPanel() {
+  document.getElementById("pricingPanel").classList.toggle("hidden");
+}
+
+async function savePricing() {
+  const body = {
+    input_per_1m_usd: parseFloat(document.getElementById("priceInput").value),
+    output_per_1m_usd: parseFloat(document.getElementById("priceOutput").value),
+    usd_to_cny: parseFloat(document.getElementById("priceRate").value),
+  };
+  document.getElementById("pricingMsg").textContent = "保存中…";
+  try {
+    const saved = await api("/gen/pricing", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    pricing = {
+      input_per_1m_usd: Number(saved.input_per_1m_usd),
+      output_per_1m_usd: Number(saved.output_per_1m_usd),
+      usd_to_cny: Number(saved.usd_to_cny),
+    };
+    document.getElementById("pricingMsg").textContent = "已保存，成本已按新定价重算。";
+    if (currentTaskId) { viewTask(currentTaskId, true); }
+    loadHistory();
+  } catch (e) {
+    document.getElementById("pricingMsg").textContent = "保存失败：" + e.message;
+  }
+}
+
+/* ---------- 生成进度（异步任务，每 1.5 秒轮询） ---------- */
+
+function showProgress(task) {
+  document.getElementById("progressCard").classList.remove("hidden");
+  document.getElementById("stageLabel").textContent = task.stage_label || task.stage || "";
+  document.getElementById("stagePct").textContent = (task.progress != null ? task.progress + "%" : "");
+  document.getElementById("barFill").style.width = (task.progress || 0) + "%";
+  document.getElementById("progressChars").textContent = "已输出 " + (task.chars || 0) + " 字符";
+}
+
+function setRunButtonsDisabled(disabled) {
+  ["btnRunMain", "btnGenSchema", "btnProvision"].forEach(function (id) {
+    const el = document.getElementById(id);
+    if (el) el.disabled = disabled;
+  });
+}
+
+function showTaskResult(task) {
+  currentTaskId = task.id || "";
+  const v = task.verification || { checks: {}, errors: [] };
+  const costLine = fmtCostLine(task);
+  const modelLine = shortModel(task.model) ? " · 模型：" + shortModel(task.model) : "";
+  document.getElementById("taskCost").textContent = costLine ? ("用量：" + costLine + modelLine + (task.chars ? " · " + task.chars + " 字符" : "")) : (modelLine ? "模型：" + shortModel(task.model) : "");
+  const url = deployedUrlForTask(task);
+  document.getElementById("deployLink").innerHTML = url
+    ? '已部署：<a class="openlink" href="' + url + '" target="_blank">' + url + "</a>"
+    : "";
+  const ok = v.ok !== false && !(v.errors && v.errors.length);
+  logStatus({ validation: v, repair_rounds: task.repair_rounds || 0, version: task.version, cost: costLine }, !ok);
+}
+
+async function pollTask(id) {
+  try {
+    const d = await api("/gen/task/" + encodeURIComponent(id));
+    const t = d.task;
+    showProgress(t);
+    if (t.status === "done") {
+      stopPolling();
+      setRunButtonsDisabled(false);
+      if (t.slug) { await selectProject(t.slug); }
+      showTaskResult(t);
+      loadHistory();
+    } else if (t.status === "failed") {
+      stopPolling();
+      setRunButtonsDisabled(false);
+      logStatus("生成失败：" + (t.error || "未知错误"), true);
+      loadHistory();
+    }
+  } catch (e) {
+    logStatus("查询任务失败：" + e.message, true);
+  }
+}
+
+function startPolling(id) {
+  currentTaskId = id;
+  if (pollTimer) clearInterval(pollTimer);
+  pollTimer = setInterval(function () { pollTask(id); }, 1500);
+  pollTask(id);
+}
+
+function stopPolling() {
+  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+}
+
+async function startTask(kind, slug, prompt, model, editInstruction) {
+  setRunButtonsDisabled(true);
+  document.getElementById("taskCost").textContent = "";
+  document.getElementById("deployLink").textContent = "";
+  logStatus("已提交，正在生成…");
+  try {
+    const url = kind === "app_page" ? "/gen/task/app-page" : "/gen/task/html";
+    const res = await api(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ slug: slug, prompt: prompt, model: model, edit_instruction: editInstruction }),
+    });
+    showProgress({ stage_label: "已排队", progress: 5, stage: "queued", chars: 0 });
+    startPolling(res.task_id);
+    loadHistory();
+  } catch (e) {
+    logStatus("提交失败：" + e.message, true);
+    setRunButtonsDisabled(false);
+  }
+}
+
+/* ---------- 历史任务 ---------- */
+
+async function loadHistory() {
+  try {
+    const d = await api("/gen/tasks");
+    const list = d.tasks || [];
+    const box = document.getElementById("historyList");
+    if (!list.length) { box.innerHTML = '<div class="muted">暂无任务。</div>'; return; }
+    box.innerHTML = list.map(function (t) {
+      const st = t.status === "done" ? '<span class="ok-text">完成</span>'
+        : (t.status === "failed" ? '<span class="err-text">失败</span>'
+        : '<span>进行中（' + esc(t.stage_label || t.stage) + " " + (t.progress || 0) + "%）</span>");
+      const costLine = fmtCostLine(t);
+      const url = deployedUrlForTask(t);
+      return '<div class="taskitem"><div class="taskprompt">' + esc(t.prompt || "") + "</div>"
+        + '<div class="taskmeta">' + fmtTime(t.created_at) + " · " + st
+        + (shortModel(t.model) ? " · 模型：" + esc(shortModel(t.model)) : "")
+        + (t.chars ? " · " + t.chars + " 字符" : "")
+        + (url ? ' · <a class="openlink" href="' + url + '" target="_blank">' + url + "</a>" : "")
+        + "</div>"
+        + (costLine ? '<div class="cost">用量：' + costLine + "</div>" : "")
+        + '<div style="margin-top:6px;">'
+        + (t.status === "done" ? '<button class="btn" onclick="viewTask(\'' + t.id + "')\">查看结果</button> " : "")
+        + (t.status === "running" ? '<button class="btn" onclick="followTask(\'' + t.id + "')\">跟进进度</button>" : "")
+        + "</div></div>";
+    }).join("");
+  } catch (e) {
+    document.getElementById("historyList").innerHTML = '<div class="muted">加载失败：' + esc(e.message) + "</div>";
+  }
+}
+
+async function viewTask(id, silent) {
+  try {
+    const d = await api("/gen/task/" + encodeURIComponent(id));
+    showTaskResult(d.task);
+    if (!silent) { window.scrollTo(0, 0); }
+  } catch (e) {
+    logStatus("查看任务失败：" + e.message, true);
+  }
+}
+
+function followTask(id) {
+  setRunButtonsDisabled(true);
+  startPolling(id);
+}
+
+/* ---------- 顶栏项目切换器 ---------- */
+
+function toggleSwitcher(ev) {
+  ev.stopPropagation();
+  const menu = document.getElementById("switcherMenu");
+  menu.classList.toggle("hidden");
+  if (!menu.classList.contains("hidden")) {
+    const search = document.getElementById("switcherSearch");
+    search.value = "";
+    renderSwitcherList();
+    search.focus();
+  }
+}
+
+document.addEventListener("click", (ev) => {
+  const sw = document.getElementById("projectSwitcher");
+  if (sw && !sw.contains(ev.target)) {
+    document.getElementById("switcherMenu").classList.add("hidden");
+  }
+});
+
+function renderSwitcherList() {
+  const kw = document.getElementById("switcherSearch").value.trim().toLowerCase();
+  const listEl = document.getElementById("switcherList");
+  const filtered = allProjects.filter(p => !kw || (p.slug || "").toLowerCase().includes(kw));
+  if (!filtered.length) {
+    listEl.innerHTML = '<div class="muted" style="padding:10px;text-align:center;">暂无匹配项目</div>';
+    return;
+  }
+  listEl.innerHTML = filtered.map(p => {
+    const active = currentProject && currentProject.slug === p.slug ? "active" : "";
+    return `<div class="switcher-item ${active}" onclick="selectProject('${p.slug}')">
+      <span>${p.slug}</span>
+      <span>
+        <span class="badge ${p.tier === 'app' ? 'app' : ''}">${p.tier}</span>
+        ${p.status === 'stable' ? '<span class="badge stable">stable</span>' : ''}
+      </span>
+    </div>`;
+  }).join("");
+}
+
+async function refreshProjects() {
+  try {
+    const res = await api("/gen/projects");
+    allProjects = res.items || [];
+    renderSwitcherList();
+  } catch (e) {
+    logStatus("加载项目列表失败: " + e.message, true);
+  }
+}
+
+/* ---------- 模式切换：新建 vs 已有项目 ---------- */
+
+function setTier(tier) {
+  selectedTier = tier;
+  document.querySelectorAll("#tierSegmented button").forEach(btn => {
+    btn.classList.toggle("active", btn.dataset.tier === tier);
+  });
+  syncUI();
+}
+
+function enterNewMode() {
+  currentProject = null;
+  currentSchemaHash = "";
+  appProvisioned = false;
+  stopPolling();
+  setRunButtonsDisabled(false);
+  document.getElementById("switcherLabel").textContent = "选择项目…";
+  document.getElementById("slugInput").value = "";
+  document.getElementById("promptInput").value = "";
+  document.getElementById("schemaJsonInput").value = "";
+  document.getElementById("versionTableBody").innerHTML = "";
+  document.getElementById("progressCard").classList.add("hidden");
+  document.getElementById("taskCost").textContent = "";
+  document.getElementById("deployLink").textContent = "";
+  clearStatus();
+  syncUI();
+}
+
+function syncUI() {
+  const isExisting = Boolean(currentProject);
+  const tier = isExisting ? currentProject.tier : selectedTier;
+  const isApp = tier === "app";
+
+  document.getElementById("newProjectMeta").classList.toggle("hidden", isExisting);
+  document.getElementById("existingHeaderActions").classList.toggle("hidden", !isExisting);
+  document.getElementById("historyCard").classList.toggle("hidden", !isExisting);
+  document.getElementById("schemaCard").classList.toggle("hidden", !isApp);
+
+  if (isExisting) {
+    document.getElementById("workTitle").innerHTML =
+      `${currentProject.slug} <span class="badge ${isApp ? 'app' : ''}">${tier}</span>` +
+      (currentProject.status === "stable" ? ' <span class="badge stable">stable</span>' : "");
+    document.getElementById("promptLabel").textContent = "输入新要求，重跑并自动部署";
+    document.getElementById("promptInput").placeholder = "例如：把主色调改成深蓝，列表增加按时间倒序…";
+    document.getElementById("btnRunMain").textContent = "重跑并自动部署";
+
+    const liveLink = document.getElementById("liveUrlLink");
+    const liveUrl = deployedUrlFor(currentProject);
+    if (liveUrl) {
+      liveLink.href = liveUrl;
+      liveLink.classList.remove("hidden");
+    } else {
+      liveLink.classList.add("hidden");
+    }
+    document.getElementById("btnMarkStable").classList.toggle(
+      "hidden",
+      !(isApp && currentProject.status !== "stable")
+    );
+  } else {
+    document.getElementById("workTitle").textContent = "新建项目";
+    document.getElementById("promptLabel").textContent = "需求描述";
+    document.getElementById("promptInput").placeholder = "用一句话描述你想生成的页面或轻应用…";
+    document.getElementById("btnRunMain").textContent = "生成并自动部署";
+  }
+
+  // App 档未建表时走两阶段按钮；HTML 档或已建表的 App 档直接走一键重跑部署
+  const needTwoStage = isApp && !appProvisioned;
+  document.getElementById("btnRunMain").classList.toggle("hidden", needTwoStage);
+  document.getElementById("btnGenSchema").classList.toggle("hidden", !needTwoStage);
+  document.getElementById("btnProvision").classList.toggle("hidden", !needTwoStage);
+  document.getElementById("schemaMaintainPanel").classList.toggle("hidden", !appProvisioned);
+}
+
+async function selectProject(slug) {
+  document.getElementById("switcherMenu").classList.add("hidden");
+  clearStatus();
+  try {
+    const detail = await api("/gen/projects/" + encodeURIComponent(slug));
+    currentProject = detail.project;
+    currentSchemaHash = detail.current_schema_hash || "";
+    selectedTier = currentProject.tier;
+    const versions = detail.versions || [];
+    appProvisioned = currentProject.tier === "app" && (
+      versions.length > 0 || Boolean(currentProject.page_ref)
+    );
+
+    document.getElementById("switcherLabel").textContent = currentProject.slug;
+    setModelValue(currentProject.model);
+    // 已有项目时，输入框留空给用户输入“新要求”，原需求展示在 placeholder
+    document.getElementById("promptInput").value = "";
+    document.getElementById("schemaJsonInput").value =
+      currentProject.schema && Object.keys(currentProject.schema).length
+        ? JSON.stringify(currentProject.schema, null, 2)
+        : "";
+    document.getElementById("historyScopeHint").textContent =
+      `仅显示 ${currentProject.slug} 的 ${versions.length} 个版本`;
+
+    renderVersions(versions);
+    syncUI();
+    renderSwitcherList();
+  } catch (e) {
+    logStatus("加载项目失败: " + e.message, true);
+  }
+}
+
+function renderVersions(versions) {
+  const tbody = document.getElementById("versionTableBody");
+  if (!versions.length) {
+    tbody.innerHTML = '<tr><td colspan="4" class="muted">当前项目暂无历史版本</td></tr>';
+    return;
+  }
+  tbody.innerHTML = versions.map(v => {
+    const mismatch = currentProject && currentProject.tier === "app" && v.schema_hash !== currentSchemaHash;
+    const label = v.edit_instruction || (v.version === 1 ? "初始生成" : "重新生成");
+    const rbBtn = mismatch
+      ? `<button class="btn" onclick="rollbackVersion(${v.version}, true)">按当前表重生成</button>`
+      : `<button class="btn" onclick="rollbackVersion(${v.version}, false)">恢复并部署</button>`;
+    return `<tr>
+      <td><strong>v${v.version}</strong></td>
+      <td>${label}</td>
+      <td class="muted">${v.created || "-"}</td>
+      <td class="actions">
+        <button class="btn" onclick="openTempPreview(${v.version})">临时预览</button>
+        ${rbBtn}
+      </td>
+    </tr>`;
+  }).join("");
+}
+
+/* ---------- 模型选择：下拉框 + 自定义 ---------- */
+function getSelectedModel() {
+  const sel = document.getElementById("modelInput");
+  if (sel.value === "__custom__") {
+    return document.getElementById("modelCustomInput").value.trim();
+  }
+  return sel.value.trim();
+}
+function onModelChange() {
+  const sel = document.getElementById("modelInput");
+  document.getElementById("modelCustomInput").classList.toggle("hidden", sel.value !== "__custom__");
+}
+function setModelValue(model) {
+  const sel = document.getElementById("modelInput");
+  const custom = document.getElementById("modelCustomInput");
+  const m = (model || "").trim() || DEFAULT_MODEL;
+  const exists = Array.from(sel.options).some(o => o.value === m);
+  if (exists) {
+    sel.value = m;
+    custom.classList.add("hidden");
+    custom.value = "";
+  } else {
+    sel.value = "__custom__";
+    custom.classList.remove("hidden");
+    custom.value = m;
+  }
+}
+
+/* ---------- 核心动作：生成/重跑（异步任务，自动验证、自动修复、自动部署） ---------- */
+
+async function runMainAction() {
+  const model = getSelectedModel();
+  const text = document.getElementById("promptInput").value.trim();
+
+  if (!currentProject) {
+    const slug = document.getElementById("slugInput").value.trim();
+    if (!slug || !text) {
+      logStatus("请填写项目标识 (Slug) 和需求描述。", true);
+      return;
+    }
+    if (selectedTier === "app" && !appProvisioned) {
+      logStatus("App 档请先点“1. 生成数据表草稿”并建表。", true);
+      return;
+    }
+    await startTask(selectedTier === "app" ? "app_page" : "html", slug, text, model, "");
+    return;
+  }
+
+  // 已有项目：输入新要求直接重跑并自动部署（原 prompt 保留，改动进 edit_instruction）
+  if (!text) {
+    logStatus("请输入本次修改或重跑要求。", true);
+    return;
+  }
+  const slug = currentProject.slug;
+  const kind = currentProject.tier === "app" ? "app_page" : "html";
+  await startTask(kind, slug, currentProject.prompt || text, model, text);
+}
+
+/* ---------- App 档两阶段：生成 Schema -> 建表并自动生成部署 ---------- */
+
+async function generateSchema() {
+  const slug = (currentProject ? currentProject.slug : document.getElementById("slugInput").value).trim();
+  const prompt = document.getElementById("promptInput").value.trim();
+  const model = getSelectedModel();
+  if (!slug || !prompt) {
+    logStatus("请填写项目标识 (Slug) 和需求描述。", true);
+    return;
+  }
+  logStatus("正在生成数据表草稿…");
+  try {
+    const res = await api("/gen/schema", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ slug: slug, prompt: prompt, model: model }),
+    });
+    document.getElementById("schemaJsonInput").value = JSON.stringify(res.schema, null, 2);
+    document.getElementById("schemaStateHint").textContent = "请核对字段后点“确认建表并生成部署”";
+    await refreshProjects();
+    await selectProject(slug);
+    document.getElementById("promptInput").value = prompt;
+    logStatus("数据表草稿已生成，确认无误后点击“2. 确认建表并生成部署”。");
+  } catch (e) {
+    logStatus("生成数据表草稿失败: " + e.message, true);
+  }
+}
+
+async function provisionSchema() {
+  const slug = (currentProject ? currentProject.slug : document.getElementById("slugInput").value).trim();
+  const prompt = document.getElementById("promptInput").value.trim() || (currentProject && currentProject.prompt) || "";
+  const model = getSelectedModel();
+  if (!slug) {
+    logStatus("请先填写项目标识 (Slug)。", true);
+    return;
+  }
+  let schema;
+  try {
+    schema = JSON.parse(document.getElementById("schemaJsonInput").value);
+  } catch (e) {
+    logStatus("Schema JSON 格式有误: " + e.message, true);
+    return;
+  }
+  logStatus("正在主库建表，随后自动生成页面、执行冒烟测试并部署…");
+  try {
+    await api("/gen/provision", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ slug: slug, schema: schema, prompt: prompt, model: model }),
+    });
+    await startTask("app_page", slug, prompt, model, "");
+  } catch (e) {
+    logStatus("建表或生成失败: " + e.message, true);
+  }
+}
+
+/* ---------- 新标签页独立临时预览 ---------- */
+
+async function openTempPreview(version) {
+  if (!currentProject) {
+    logStatus("请先选择一个项目。", true);
+    return;
+  }
+  const q = version ? ("?version=" + version) : "";
+  try {
+    const res = await api(
+      "/gen/projects/" + encodeURIComponent(currentProject.slug) + "/preview-link" + q,
+      { method: "POST" }
+    );
+    window.open(buildApiUrl(res.url), "_blank", "noopener");
+  } catch (e) {
+    logStatus("打开临时预览失败: " + e.message, true);
+  }
+}
+
+/* ---------- 标记稳定 / 回滚 / 删除 / Schema 维护 ---------- */
+
+async function publishStable() {
+  if (!currentProject) return;
+  try {
+    await api("/gen/publish", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ slug: currentProject.slug }),
+    });
+    await refreshProjects();
+    await selectProject(currentProject.slug);
+    logStatus("已标记为稳定状态 (stable)，不改表名、不搬数据。");
+  } catch (e) {
+    logStatus("标记稳定失败: " + e.message, true);
+  }
+}
+
+async function rollbackVersion(version, regenerate) {
+  if (!currentProject) return;
+  logStatus("正在恢复版本并自动部署…");
+  try {
+    const res = await api("/gen/rollback", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        slug: currentProject.slug,
+        version: version,
+        regenerate: regenerate,
+        auto_deploy: true,
+      }),
+    });
+    await selectProject(currentProject.slug);
+    const url = res.deployed && res.deployed.url ? res.deployed.url : "";
+    logStatus("已恢复并部署为 v" + res.version.version + (url ? "：" + url : "。"));
+  } catch (e) {
+    logStatus("恢复失败: " + e.message, true);
+  }
+}
+
+async function deleteCurrentProject() {
+  if (!currentProject) return;
+  const slug = currentProject.slug;
+  if (!confirm(`确认彻底删除项目「${slug}」及其所有数据表、历史版本与部署文件？此操作不可撤销。`)) return;
+  try {
+    await api("/gen/project?slug=" + encodeURIComponent(slug) + "&confirm=true", {
+      method: "DELETE",
+    });
+    enterNewMode();
+    await refreshProjects();
+    logStatus(`已彻底删除项目「${slug}」。`);
+  } catch (e) {
+    logStatus("删除失败: " + e.message, true);
+  }
+}
+
+async function fastAddField() {
+  if (!currentProject) return;
+  const table = document.getElementById("addFieldTable").value.trim();
+  const name = document.getElementById("addFieldName").value.trim();
+  const type = document.getElementById("addFieldType").value;
+  if (!table || !name) {
+    logStatus("请填写逻辑表名和新字段名。", true);
+    return;
+  }
+  try {
+    await api("/gen/schema-change", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        slug: currentProject.slug,
+        mode: "add-field",
+        table: table,
+        new_fields: [{ name: name, type: type, required: false }],
+      }),
+    });
+    await selectProject(currentProject.slug);
+    logStatus(`已向 ${table} 追加可选字段 ${name} (${type})。`);
+  } catch (e) {
+    logStatus("追加字段失败: " + e.message, true);
+  }
+}
+
+async function exportTableJson() {
+  if (!currentProject) return;
+  const table = document.getElementById("exportTableName").value.trim();
+  if (!table) { logStatus("请填写要导出的逻辑表名。", true); return; }
+  try {
+    const res = await api(
+      "/gen/projects/" + encodeURIComponent(currentProject.slug) + "/export/" + encodeURIComponent(table)
+    );
+    const blob = new Blob([JSON.stringify(res.items, null, 2)], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `${currentProject.slug}-${table}.json`;
+    a.click();
+    logStatus(`已导出 ${res.count} 条记录。`);
+  } catch (e) {
+    logStatus("导出失败: " + e.message, true);
+  }
+}
+
+async function destructiveRebuild() {
+  if (!currentProject) return;
+  if (!confirm("确认重建数据表？服务端会先自动备份旧数据，随后删表并按新 Schema 重建空表。")) return;
+  try {
+    const new_schema = JSON.parse(document.getElementById("schemaJsonInput").value);
+    const res = await api("/gen/schema-change", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ slug: currentProject.slug, mode: "destructive", new_schema: new_schema }),
+    });
+    await selectProject(currentProject.slug);
+    logStatus({ message: "重建完成（旧数据已自动备份）", backup_paths: res.backup_paths });
+  } catch (e) {
+    logStatus("重建失败: " + e.message, true);
+  }
+}
+
+async function importTableJson() {
+  if (!currentProject) return;
+  const table = document.getElementById("importTableName").value.trim();
+  if (!table) { logStatus("请填写目标逻辑表名。", true); return; }
+  try {
+    const rows = JSON.parse(document.getElementById("importJsonInput").value);
+    const res = await api("/gen/import", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ slug: currentProject.slug, table: table, rows: rows }),
+    });
+    logStatus(res, res.failed > 0);
+  } catch (e) {
+    logStatus("导入失败: " + e.message, true);
+  }
+}
+
+enterNewMode();
+loadPricing().then(function () { refreshProjects(); loadHistory(); });
+</script>
+</body>
+</html>
