@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>数据接口 · 家庭温光监测</title>
+<style>
+  :root { --bg:#F8FAFC; --card:#FFF; --text:#0F172A; --muted:#64748B; --border:#E2E8F0; --accent:#0EA5E9; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; background:var(--bg); color:var(--text); line-height:1.55; }
+  header { background:linear-gradient(135deg,#0F172A 0%,#1E293B 100%); color:#F8FAFC; padding:24px 32px 20px; }
+  header h1 { margin:0 0 6px; font-size:22px; }
+  header p { margin:0; color:#94A3B8; font-size:14px; }
+  header a { color:#7DD3FC; }
+  .container { max-width:1100px; margin:0 auto; padding:24px 24px 48px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:20px 22px; margin-bottom:20px; }
+  .card h2 { margin:0 0 12px; font-size:16px; }
+  .row { display:flex; flex-wrap:wrap; gap:10px; align-items:end; }
+  label { font-size:13px; color:var(--muted); display:flex; flex-direction:column; gap:4px; }
+  select, input { font-size:14px; padding:8px 10px; border-radius:8px; border:1px solid var(--border); background:#FFF; color:var(--text); min-height:40px; }
+  button { font-size:14px; padding:9px 16px; border-radius:8px; border:1px solid var(--border); background:#0F172A; color:#FFF; cursor:pointer; min-height:40px; }
+  button.ghost { background:#FFF; color:var(--text); }
+  code, .mono { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12.5px; word-break:break-all; }
+  .urlbox { background:#F1F5F9; border:1px solid var(--border); border-radius:8px; padding:10px 12px; margin-top:12px; }
+  table { width:100%; border-collapse:collapse; font-size:12.5px; }
+  th, td { padding:7px 9px; border-bottom:1px solid var(--border); text-align:right; white-space:nowrap; }
+  th:first-child, td:first-child { text-align:left; }
+  .table-wrap { max-height:380px; overflow:auto; border:1px solid var(--border); border-radius:8px; margin-top:12px; }
+  .note { font-size:12.5px; color:var(--muted); margin-top:8px; }
+  ul { margin:6px 0; padding-left:18px; font-size:13.5px; }
+  li { margin:4px 0; }
+  @media (max-width:640px){ header{padding:20px} .container{padding:16px 12px 40px} }
+</style>
+</head>
+<body>
+<header>
+  <h1>数据接口</h1>
+  <p>原始数据查询、复制与下载 · <a href="./">← 返回看板</a></p>
+</header>
+<div class="container">
+  <div class="card">
+    <h2>按条件取数</h2>
+    <div class="row">
+      <label>粒度
+        <select id="kind">
+          <option value="daily">每日汇总 daily</option>
+          <option value="hourly">小时级 hourly</option>
+          <option value="monthly">月度汇总 monthly</option>
+        </select>
+      </label>
+      <label>起始 <input id="from" type="date" /></label>
+      <label>结束 <input id="to" type="date" /></label>
+      <label>字段（逗号分隔，可空） <input id="fields" type="text" placeholder="date,temp_mean_c" size="22" /></label>
+      <button id="query">查询预览</button>
+      <button id="copyjson" class="ghost">复制 JSON</button>
+      <button id="dlcsv" class="ghost">下载当前筛选 CSV</button>
+      <button id="dljson" class="ghost">下载当前筛选 JSON</button>
+      <button id="dlallcsv" class="ghost">下载全部原始 CSV</button>
+      <button id="dlalljson" class="ghost">下载全部原始 JSON</button>
+    </div>
+    <div class="row" style="margin-top:10px">
+      <button class="ghost" data-range="7">过去一周</button>
+      <button class="ghost" data-range="30">过去一月</button>
+      <button class="ghost" data-range="90">过去三月</button>
+      <button class="ghost" data-range="ytd">今年以来</button>
+      <button class="ghost" data-range="all">全部</button>
+      <button class="ghost" data-forward="7">起始日起一周</button>
+      <button class="ghost" data-forward="30">起始日起一月</button>
+    </div>
+    <div class="urlbox mono" id="urlbox"></div>
+    <div class="note" id="status"></div>
+    <div class="table-wrap"><table id="preview"><thead></thead><tbody></tbody></table></div>
+  </div>
+  <div class="card">
+    <h2>接口一览（程序调用）</h2>
+    <ul>
+      <li><code>GET api/data/meta</code> — 表结构、时间范围、行数与可下载文件清单</li>
+      <li><code>GET api/data/daily?from=2025-01-01&amp;to=2025-12-31</code> — 每日汇总（参数：from/to/fields/limit/format=csv）</li>
+      <li><code>GET api/data/hourly?from=2026-11-01&amp;to=2026-11-26</code> — 小时级原始聚合</li>
+      <li><code>GET api/data/monthly</code> — 月度汇总</li>
+      <li><code>GET api/latest</code> — 最新一日与最新一小时</li>
+      <li><code>GET api/data/files/esp_clean_full.parquet</code> — 分钟级全量清洗数据（parquet）；同目录还有 csv 与 esp_data.db</li>
+    </ul>
+    <div class="note">所有接口与看板同域同登录态，程序调用带上浏览器登录 cookie 或面板直达 token 即可。</div>
+  </div>
+  <div class="card">
+    <h2>全量文件下载</h2>
+    <div id="files" class="note">加载中…</div>
+  </div>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+let latestDate = "";
+function fmtDate(d) { return d.toISOString().slice(0, 10); }
+function setRange(days) {
+  if (!latestDate) return;
+  const end = new Date(latestDate + "T00:00:00");
+  const start = new Date(end); start.setDate(start.getDate() - days + 1);
+  $("from").value = fmtDate(start); $("to").value = fmtDate(end);
+  refreshUrl(); query();
+}
+document.querySelectorAll("[data-range]").forEach(b => b.addEventListener("click", () => {
+  const v = b.dataset.range;
+  if (v === "all") { $("from").value = ""; $("to").value = ""; refreshUrl(); query(); }
+  else if (v === "ytd") { if (latestDate) { $("from").value = latestDate.slice(0, 4) + "-01-01"; $("to").value = latestDate; } refreshUrl(); query(); }
+  else setRange(Number(v));
+}));
+document.querySelectorAll("[data-forward]").forEach(b => b.addEventListener("click", () => {
+  if (!$("from").value) { $("status").textContent = "先选起始日期"; return; }
+  const start = new Date($("from").value + "T00:00:00");
+  const end = new Date(start); end.setDate(end.getDate() + Number(b.dataset.forward) - 1);
+  $("to").value = fmtDate(end); refreshUrl(); query();
+}));
+function buildUrl(fmt) {
+  const kind = $("kind").value;
+  const p = new URLSearchParams();
+  let f = $("from").value.trim(), t = $("to").value.trim();
+  if (kind === "monthly") { f = f.slice(0, 7); t = t.slice(0, 7); }
+  if (f) p.set("from", f);
+  if (t) p.set("to", t);
+  if ($("fields").value.trim()) p.set("fields", $("fields").value.trim());
+  if (fmt) p.set("format", fmt);
+  const q = p.toString();
+  return "api/data/" + kind + (q ? "?" + q : "");
+}
+function refreshUrl() { $("urlbox").textContent = location.origin + location.pathname.replace(/data\/?$/, "") + buildUrl(""); }
+["kind","from","to","fields"].forEach(id => $(id).addEventListener("input", refreshUrl));
+refreshUrl();
+let lastRows = [], lastFields = [];
+async function query() {
+  $("status").textContent = "查询中…";
+  const res = await fetch(buildUrl(""), {credentials: "same-origin"});
+  const data = await res.json();
+  lastRows = data.rows || []; lastFields = data.fields || [];
+  $("status").textContent = "共 " + data.count + " 行，预览前 50 行";
+  $("preview").querySelector("thead").innerHTML = "<tr>" + lastFields.map(f => "<th>" + f + "</th>").join("") + "</tr>";
+  $("preview").querySelector("tbody").innerHTML = lastRows.slice(0, 50).map(r =>
+    "<tr>" + lastFields.map(f => "<td>" + (r[f] === null || r[f] === undefined ? "" : (typeof r[f] === "number" ? Math.round(r[f] * 10000) / 10000 : r[f])) + "</td>").join("") + "</tr>").join("");
+}
+$("query").addEventListener("click", query);
+$("copyjson").addEventListener("click", async () => {
+  if (!lastRows.length) await query();
+  await navigator.clipboard.writeText(JSON.stringify(lastRows, null, 1));
+  $("status").textContent = "已复制 " + lastRows.length + " 行 JSON";
+});
+$("dlcsv").addEventListener("click", () => { location.href = buildUrl("csv"); });
+$("dlallcsv").addEventListener("click", () => { location.href = "api/data/" + $("kind").value + "?format=csv"; });
+$("dlalljson").addEventListener("click", async () => {
+  const res = await fetch("api/data/" + $("kind").value, {credentials: "same-origin"});
+  const blob = await res.blob();
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob); a.download = "esp_" + $("kind").value + "_all.json"; a.click();
+});
+$("dljson").addEventListener("click", async () => {
+  const res = await fetch(buildUrl(""), {credentials: "same-origin"});
+  const blob = await res.blob();
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob); a.download = "esp_" + $("kind").value + ".json"; a.click();
+});
+fetch("api/data/meta", {credentials: "same-origin"}).then(r => r.json()).then(d => {
+  $("files").innerHTML = (d.files || []).map(f =>
+    '<div style="margin:4px 0"><a href="api/data/files/' + f + '">' + f + "</a></div>").join("") || "暂无文件";
+  const t = d.tables || {};
+  if (t.daily && t.daily.to) { latestDate = t.daily.to; query(); }
+  $("status").textContent = Object.keys(t).map(k => k + " " + t[k].rows + " 行（" + t[k].from + " 至 " + t[k].to + "）").join(" · ");
+});
+</script>
+</body>
+</html>
