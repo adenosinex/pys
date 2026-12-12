@@ -21,6 +21,7 @@ app's data directory only and are never rendered back (host only).
 import base64
 import gzip
 import hashlib
+import html
 import json
 import os
 import re
@@ -56,7 +57,7 @@ OUTPUT_DIR = os.path.join(DATA_DIR, "output")
 STORE_FILE = os.path.join(DATA_DIR, "sources.json")
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
-PUBLIC_BASE = "https://debi.su7.dpdns.org"
+PUBLIC_BASE = "https://debi4.zin7.de"
 STALE_SECONDS = 12 * 3600
 MAX_SUB_BYTES = 8 * 1024 * 1024
 
@@ -135,6 +136,7 @@ def _public_source(src):
         "label": src.get("label") or src.get("host") or "",
         "host": src.get("host") or "",
         "link": "%s/sub/conv/%s.yaml" % (PUBLIC_BASE, src["token"]),
+        "singbox_link": "%s/sub/conv/%s.json" % (PUBLIC_BASE, src["token"]),
         "node_count": src.get("node_count", 0),
         "registered": sum(1 for e in nodes.values() if e.get("status") == "kept"),
         "gone": sum(1 for e in nodes.values() if e.get("status") == "gone"),
@@ -499,9 +501,26 @@ def plan_output(src, kept):
         region_winners.setdefault(region, []).extend(by_ip.values())
     for region, winners in region_winners.items():
         winners = sorted(winners, key=lambda t: _speed_key(t[2]))
+        # Cross-protocol twins: same region + same egress IP, both kept
+        # on purpose (dedup runs per protocol). Their numbers drift
+        # with retest speed, so BOTH names carry a stable port suffix
+        # in the self-run form (middle dot + the node's own service
+        # port). Nodes without a twin keep byte-identical names.
+        _twins = set()
+        _by_ip = {}
+        for _fp, _node, _test in winners:
+            _ip = _test.get("egress_ip") or ""
+            if _ip:
+                _by_ip.setdefault(_ip, []).append((_fp, _node))
+        for _members in _by_ip.values():
+            _protos = {str(_n.get("type") or "").lower() for _f, _n in _members}
+            if len(_members) > 1 and len(_protos) > 1:
+                _twins.update(_f for _f, _n in _members)
         for i, (_fp, node, test) in enumerate(winners):
             base = region if len(winners) == 1 else "%s-%02d" % (region, i + 1)
             display = rich_display(base, test)
+            if _fp in _twins and node.get("port"):
+                display += "\u00b7%s" % node["port"]
             new_node = dict(node)
             new_node["name"] = display
             renamed.append((display, new_node, test, region))
@@ -617,6 +636,17 @@ def refresh_source(src, force=False):
     with open(tmp, "w", encoding="utf-8") as fh:
         fh.write(text)
     os.replace(tmp, out_path)
+    try:
+        from singbox_conv import singbox_json as _sb_json
+        _sb = _sb_json(yaml.safe_load(text))
+        if _sb:
+            _sb_path = os.path.join(OUTPUT_DIR, src["token"] + ".json")
+            _sb_tmp = _sb_path + ".tmp"
+            with open(_sb_tmp, "w", encoding="utf-8") as fh:
+                fh.write(_sb)
+            os.replace(_sb_tmp, _sb_path)
+    except Exception:
+        pass
     src.update({
         "updated": now, "last_error": None,
         "node_count": len(kept), "last_added": added, "last_gone": gone,
@@ -694,6 +724,27 @@ def _probe_204(url, timeout=15):
     return "000", None
 
 
+def _port_is_listening(port):
+    """True if something already accepts TCP on 127.0.0.1:port."""
+    import socket as _socket
+
+    try:
+        with _socket.create_connection(("127.0.0.1", port), timeout=0.25):
+            return True
+    except OSError:
+        return False
+
+
+def _wait_port_free(port, timeout=5.0):
+    """Bounded wait until nothing listens on 127.0.0.1:port. Best effort."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not _port_is_listening(port):
+            return True
+        time.sleep(0.1)
+    return not _port_is_listening(port)
+
+
 def test_node(mihomo, node, light=False):
     """Run one node through a throwaway mihomo instance and measure
     egress / latency / speed. Returns a result dict (ok flag plus
@@ -701,6 +752,12 @@ def test_node(mihomo, node, light=False):
     is skipped (connectivity, latency and egress identity only) and
     the caller keeps the previous full-run speed on record."""
     result = {"ok": False, "tested_at": time.time()}
+    if _port_is_listening(TEST_PORT):
+        # A stale or foreign process already owns the test port:
+        # refuse instead of connecting to it and misattributing
+        # its answers to this node.
+        result["error"] = "test_port_busy"
+        return result
     os.makedirs(SCRATCH_DIR, exist_ok=True)
     try:
         os.chmod(SCRATCH_DIR, 0o700)
@@ -729,12 +786,18 @@ def test_node(mihomo, node, light=False):
         import socket as _socket
         up = False
         for _ in range(40):
+            if proc.poll() is not None:
+                # Our client died: whatever answers the port now
+                # is not ours — never trust it.
+                break
             try:
                 with _socket.create_connection(("127.0.0.1", TEST_PORT), timeout=0.5):
                     up = True
                     break
             except OSError:
                 time.sleep(0.25)
+        if up and proc.poll() is not None:
+            up = False
         if not up:
             result["error"] = "client_start_failed"
             return result
@@ -798,6 +861,14 @@ def test_node(mihomo, node, light=False):
             proc.wait(timeout=5)
         except Exception:
             proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+        # Wait until the port is actually free: the next
+        # test_node() call must never connect to this dying
+        # instance and mistake it for its own.
+        _wait_port_free(TEST_PORT, timeout=5)
         try:
             os.unlink(cfg_path)
         except OSError:
@@ -1285,6 +1356,37 @@ def _is_loopback_direct(environ):
 # unreachable from outside. GET-only, read-only, no state changes.
 
 
+# --- direct domains (subrender-20261118) --------------------------------
+# The DIRECT-domain list lives in the shared subscriptions data dir and is
+# substituted into the self-built subscription templates at request time by
+# the subrender service (loopback :19999). No sync step: a save here takes
+# effect on debi immediately and on shoc with the next data sync (<=5 min).
+DIRECT_LIST_FILE = "/srv/apphub/data/projects/subscriptions/list.json"
+_DIRECT_DOMAIN_RE = re.compile(
+    r"^(?=.{4,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?"
+    r"(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$")
+
+
+def _load_direct_list():
+    with open(DIRECT_LIST_FILE, encoding="utf-8") as fh:
+        return json.load(fh)["domains"]
+
+
+def _save_direct_list(items):
+    tmp = DIRECT_LIST_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump({"domains": items}, fh, ensure_ascii=False, indent=1)
+        fh.write("\n")
+    os.replace(tmp, DIRECT_LIST_FILE)
+
+
+def _direct_state(items):
+    return {"ok": True, "domains": items,
+            "note": "保存后立即在 debi 生效，shoc 最多 5 分钟后生效。"}
+
+
+
+
 def _ui_probe():
     import urllib.error
     import urllib.request
@@ -1292,7 +1394,7 @@ def _ui_probe():
     targets = [
         ("panel", "http://127.0.0.1:17800/"),
         ("subconv", "http://127.0.0.1:19170/"),
-        ("directmgr-notbuilt", "http://127.0.0.1:19999/"),
+        ("subrender", "http://127.0.0.1:19999/health"),
     ]
     results = {}
     for name, url in targets:
@@ -1336,12 +1438,70 @@ def _auto_refresh_stale(store):
         _save_store(store)
 
 
+SELF_SUB_SECRET_FILE = os.path.join(DATA_DIR, "self_sub.secret.txt")
+_SELF_SUB_NAME_RE = re.compile(r"^[0-9a-f]{32}\.yaml$")
+
+
+def _public_host(environ):
+    host = (environ.get("HTTP_X_FORWARDED_HOST") or "").strip()
+    if host:
+        return host
+    host = (environ.get("HTTP_HOST") or "").strip()
+    if host.startswith("127.0.0.1") or host.startswith("localhost"):
+        return ""
+    return host
+
+
+def _speed_sub_url(environ):
+    try:
+        with open(os.path.join(DATA_DIR, "speed_sub.secret.txt"), encoding="utf-8") as fh:
+            url = fh.read().strip()
+    except OSError:
+        return None
+    if url.startswith("https://") and "/speed/sub/" in url:
+        return url
+    return None
+
+
+def _self_sub_url(environ):
+    """Build this request's self-hosted subscription URL, or None.
+
+    The subscription filename is itself a credential: it lives only in
+    DATA_DIR/self_sub.secret.txt (one line), never in code. Returns None
+    when the file is missing/unreadable/malformed or no Host was sent;
+    callers render a placeholder instead of any hardcoded fallback.
+    """
+    try:
+        with open(SELF_SUB_SECRET_FILE, encoding="utf-8") as fh:
+            name = fh.read().strip()
+    except OSError:
+        return None
+    if not _SELF_SUB_NAME_RE.match(name):
+        return None
+    host = _public_host(environ)
+    if not host:
+        return None
+    return "https://%s/sub/%s" % (host, name)
+
+
+
+
+def _render_page(environ):
+    url = _self_sub_url(environ)
+    value = html.escape(url, quote=True) if url else "未配置订阅文件名"
+    page = PAGE.replace("__SELF_SUB_URL__", value, 1)
+    sp_url = _speed_sub_url(environ)
+    sp_value = html.escape(sp_url, quote=True) if sp_url else "未配置测速订阅"
+    page = page.replace("__SPEED_SUB_URL__", sp_value, 1)
+    return page
+
+
 def application(environ, start_response):
     method = environ.get("REQUEST_METHOD", "GET")
     path = environ.get("PATH_INFO") or "/"
 
     if path == "/" and method == "GET":
-        body = PAGE.encode("utf-8")
+        body = _render_page(environ).encode("utf-8")
         start_response("200 OK", [("Content-Type", "text/html; charset=utf-8"),
                                   ("Content-Length", str(len(body)))])
         return [body]
@@ -1361,6 +1521,52 @@ def application(environ, start_response):
             return _json(start_response, "200 OK",
                          {"ok": False, "error": "probe_failed",
                           "message": str(exc)[:200]})
+
+    if path == "/api/direct/list" and method == "GET":
+        with _lock:
+            return _json(start_response, "200 OK",
+                         _direct_state(_load_direct_list()))
+
+    if path == "/api/direct/add" and method == "POST":
+        data = _read_json(environ)
+        domain = data.get("domain")
+        note = str(data.get("note") or "").strip()[:80]
+        if not isinstance(domain, str) or domain != domain.strip() \
+                or not _DIRECT_DOMAIN_RE.match(domain or ""):
+            return _json(start_response, "400 Bad Request",
+                         {"ok": False, "error": "bad_format",
+                          "message": "格式不标准，应为纯域名如 dedirock.com"
+                                     "（小写、无协议/路径/端口/尾点）。"})
+        with _lock:
+            items = _load_direct_list()
+            if any(it["domain"] == domain for it in items):
+                return _json(start_response, "200 OK",
+                             {"ok": True, "duplicate": True,
+                              "message": "已在名单中：" + domain,
+                              **_direct_state(items)})
+            items.append({"domain": domain, "builtin": False,
+                          "note": note,
+                          "added_at": time.strftime(
+                              "%Y-%m-%d %H:%M", time.localtime())})
+            _save_direct_list(items)
+            return _json(start_response, "200 OK",
+                         {"ok": True, "message": "已添加，立即生效。",
+                          **_direct_state(items)})
+
+    if path == "/api/direct/delete" and method == "POST":
+        data = _read_json(environ)
+        domain = str(data.get("domain") or "")
+        with _lock:
+            items = _load_direct_list()
+            kept = [it for it in items if it["domain"] != domain]
+            if len(kept) == len(items):
+                return _json(start_response, "404 Not Found",
+                             {"ok": False, "error": "not_found",
+                              "message": "名单中没有这一条。"})
+            _save_direct_list(kept)
+            return _json(start_response, "200 OK",
+                         {"ok": True, "message": "已删除，立即生效。",
+                          **_direct_state(kept)})
 
     if path == "/api/session" and method == "GET":
         return _json(start_response, "200 OK",
@@ -1655,8 +1861,33 @@ PAGE = """<!DOCTYPE html>
     <div class="meta">自建节点的订阅链接（3 个节点：AnyTLS IPv6 / AnyTLS IPv4 / Hysteria2 IPv6）。
     默认是 IPv6 入口；IPv6 拉不到时把主机名 debi 换成 debi4 走 IPv4 即可。</div>
     <div class="linkbox">
-      <input type="text" readonly value="https://debi.su7.dpdns.org/sub/6f09ed75fc16a785f191d741146f3fc7.yaml">
+      <input type="text" readonly value="__SELF_SUB_URL__">
       <button type="button" class="copy" id="vps-copy">复制链接</button>
+    </div>
+  </div>
+
+
+
+  <div class="card">
+    <div class="title" style="font-weight:600">测速订阅（完整订阅 · 实测速度）</div>
+    <div class="meta">node-speedtest 生成的完整订阅：原规则加实测速度改名，每日自动刷新测速。</div>
+    <div class="linkbox">
+      <input type="text" readonly value="__SPEED_SUB_URL__">
+      <button type="button" class="copy" id="speed-copy">复制链接</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="title" style="font-weight:600">直连域名</div>
+    <div class="meta">这些域名走 DIRECT，不绕节点。保存后立即在 debi 的自建订阅里生效，shoc 最多 5 分钟后生效。只接受纯域名（小写、无协议/路径/端口/尾点）。</div>
+    <div id="direct-list" style="margin-top:10px"></div>
+    <label>域名</label>
+    <input id="d-domain" type="text" placeholder="如：example.com" autocapitalize="off" autocomplete="off" spellcheck="false">
+    <label>备注（可选）</label>
+    <input id="d-note" type="text" maxlength="80" placeholder="备注">
+    <div class="row" style="margin-top:12px">
+      <button id="d-add" class="primary" type="button">添加</button>
+      <span id="d-msg" class="msg"></span>
     </div>
   </div>
 
@@ -1694,6 +1925,36 @@ function esc(v) {
   return String(v == null ? "" : v).replace(/[&<>"']/g, (c) => (
     {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
 }
+async function directLoad() {
+  const st = await api("api/direct/list");
+  const box = $("direct-list");
+  if (!st || !st.ok) { box.innerHTML = '<div class="meta err">名单读取失败。</div>'; return; }
+  if (!st.domains.length) { box.innerHTML = '<div class="meta">名单是空的。</div>'; return; }
+  box.innerHTML = st.domains.map((it) => {
+    const tag = it.builtin ? ' <span class="meta">内置</span>' : "";
+    const note = it.note ? ' <span class="meta">' + esc(it.note) + '</span>' : "";
+    const when = it.added_at ? ' <span class="meta">' + esc(it.added_at) + '</span>' : "";
+    const del = it.builtin ? "" : ' <button type="button" class="danger" data-del="' + esc(it.domain) + '">删除</button>';
+    return '<div class="row" style="margin:6px 0"><span>' + esc(it.domain) + '</span>' + tag + note + when + del + '</div>';
+  }).join("");
+  box.querySelectorAll("[data-del]").forEach((b) => {
+    b.onclick = async () => {
+      const done = busyBtn(b);
+      const r = await api("api/direct/delete", "POST", {domain: b.getAttribute("data-del")});
+      done();
+      $("d-msg").textContent = (r && r.message) || "";
+      if (r && r.ok) directLoad();
+    };
+  });
+}
+$("d-add").onclick = async () => {
+  const done = busyBtn($("d-add"));
+  const r = await api("api/direct/add", "POST", {domain: $("d-domain").value, note: $("d-note").value});
+  done();
+  $("d-msg").textContent = (r && (r.message || r.error)) || "";
+  if (r && r.ok) { $("d-domain").value = ""; $("d-note").value = ""; directLoad(); }
+};
+directLoad();
 function detailTable(rows) {
   if (!rows || !rows.length) return '<div class="meta">暂无节点记录。</div>';
   const head = ["节点", "状态", "出口 IP", "地区", "ASN / 组织", "IP质量", "速度", "延迟", "YouTube", "成功率"];
@@ -1749,6 +2010,10 @@ function render(sources) {
       <div class="title"></div>
       <div class="meta">${meta}</div>
       <div class="linkbox">
+        <input type="text" readonly value="${s.singbox_link || ''}" placeholder="sing-box 链接">
+        <button type="button" class="copy-sb">复制 sing-box 链接</button>
+      </div>
+      <div class="linkbox">
         <input type="text" readonly value="${s.link}">
         <button type="button" class="copy">复制链接</button>
       </div>
@@ -1766,7 +2031,9 @@ function render(sources) {
     card.querySelector(".title").textContent = s.label || s.host;
     const msg = card.querySelector(".opmsg");
     card.querySelector(".copy").onclick = async () => {
-      const inp = card.querySelector(".linkbox input");
+      const sbBtn = card.querySelector(".copy-sb");
+      if (sbBtn) sbBtn.onclick = () => { const i2 = card.querySelectorAll(".linkbox input")[0]; i2.select(); document.execCommand("copy"); sbBtn.textContent = "已复制"; };
+      const inp = card.querySelectorAll(".linkbox input")[1];
       try { await navigator.clipboard.writeText(inp.value); msg.textContent = "已复制。"; }
       catch (e) { inp.select(); document.execCommand("copy"); msg.textContent = "已复制。"; }
     };
