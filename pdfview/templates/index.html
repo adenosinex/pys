@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>书架 · PDF 阅读</title>
+<script src="static/vendor/vue3.5.global.prod.js__TOKEN_QS__"></script>
+<script src="static/vendor/axios1.1.min.js__TOKEN_QS__"></script>
+<script>window.PDFVIEW_TOKEN = __TOKEN_JSON__; window.PDFVIEW_BASE = __BASE_JSON__;window.PDFVIEW_FILES=__FILES_JSON__;</script>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif;background:#f7f5f0;color:#26221c}
+  header{position:sticky;top:0;z-index:40;background:rgba(255,255,255,.92);backdrop-filter:blur(8px);border-bottom:1px solid #e8e2d6}
+  .hin{max-width:72rem;margin:0 auto;padding:12px 16px;display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+  h1{font-size:20px;margin:0;font-weight:700}
+  .search{flex:1;min-width:10rem;border:1px solid #ddd5c4;border-radius:999px;padding:8px 14px;font-size:14px;background:#fff}
+  select{border:1px solid #ddd5c4;border-radius:999px;padding:8px 10px;font-size:14px;background:#fff}
+  .upbtn{border:1px solid #0f766e;color:#0f766e;background:#fff;border-radius:999px;padding:8px 14px;font-size:14px;cursor:pointer}
+  main{max-width:72rem;margin:0 auto;padding:20px 16px 48px}
+  h2{font-size:16px;margin:24px 0 12px;color:#4a4234}
+  .cont{display:flex;gap:14px;overflow-x:auto;padding-bottom:8px}
+  .contcard{flex:0 0 300px;display:flex;gap:12px;background:#fff;border:1px solid #e8e2d6;border-radius:12px;padding:12px;cursor:pointer}
+  .contcard:hover{border-color:#0f766e}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:20px 16px}
+  .chips{display:flex;gap:8px;flex-wrap:wrap;margin:4px 0 14px}
+  .chip{padding:5px 12px;border:1px solid #d8d0bd;border-radius:999px;background:#fff;cursor:pointer;font-size:13px}
+  .chip.on{background:#0f766e;color:#fff;border-color:#0f766e}
+  .vars{display:flex;gap:5px;flex-wrap:wrap;margin-top:5px}
+  .varbtn{padding:2px 8px;font-size:11px;border:1px solid #d8d0bd;border-radius:999px;background:#f7f3e8;cursor:pointer}
+  .varbtn.on{background:#0f766e;color:#fff;border-color:#0f766e}
+  .book{cursor:pointer}
+  .cover{aspect-ratio:3/4.2;background:#fff;border:1px solid #e8e2d6;border-radius:6px;overflow:hidden;display:flex;align-items:center;justify-content:center;color:#b8ae97;font-size:13px;box-shadow:0 2px 8px rgba(60,50,30,.08)}
+  .cover img{width:100%;height:100%;object-fit:cover;object-position:top}
+  .btitle{font-size:14px;font-weight:600;margin:8px 0 2px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+  .bmeta{font-size:12px;color:#8a7f68}
+  .bar{height:4px;background:#ece5d4;border-radius:2px;margin-top:6px;overflow:hidden}
+  .bar i{display:block;height:100%;background:#0f766e}
+  .ops{display:flex;gap:6px;margin-top:6px}
+  .ops button{font-size:12px;border:1px solid #ddd5c4;background:#fff;border-radius:6px;padding:2px 8px;cursor:pointer;color:#6b5f45}
+  .ops button.del{color:#b91c1c;border-color:#fecaca}
+  .msg{font-size:14px;margin:10px 0}
+  .err{color:#b91c1c}.ok{color:#047857}
+  .drop{border:2px dashed transparent;border-radius:12px}
+  .drop.drag{border-color:#0f766e;background:#f0fdfa}
+  .rename{display:flex;gap:6px;margin-top:6px}
+  .rename input{flex:1;border:1px solid #ddd5c4;border-radius:6px;padding:4px 8px;font-size:13px;min-width:0}
+  @media (max-width:640px){.grid{grid-template-columns:repeat(auto-fill,minmax(110px,1fr))}.contcard{flex-basis:260px}}
+</style>
+</head>
+<body>
+<div id="app">
+<header><div class="hin">
+  <h1>书架</h1>
+  <input class="search" v-model="query" placeholder="搜索书名…">
+  <select v-model="sortKey">
+    <option value="recent">最近阅读</option>
+    <option value="time_desc">最新上传</option>
+    <option value="name_asc">书名 A→Z</option>
+  </select>
+  <label class="upbtn">＋ 上传<input type="file" accept=".pdf,application/pdf" multiple hidden @change="onPick"></label>
+</div></header>
+<main class="drop" :class="{drag:dragging}" @dragover.prevent="dragging=true" @dragleave.prevent="dragging=false" @drop.prevent="onDrop">
+  <div v-if="authError" class="msg err">未登录，无法读取书架，<a href="/login">去登录</a></div>
+  <p v-if="uploadMsg" class="msg" :class="uploadOk?'ok':'err'">{{ uploadMsg }}</p>
+  <div v-if="uploading" class="msg">正在上传 {{ uploadPct }}%（{{ uploadName }}）</div>
+
+  <template v-if="continueList.length">
+    <h2>继续阅读</h2>
+    <div class="cont">
+      <div class="contcard" v-for="f in continueList" :key="'c'+f.id" @click="openReader(f)">
+        <div class="cover" style="flex:0 0 64px"><img v-if="covers[f.id] || f.cover_url" :src="covers[f.id] || (BASE + f.cover_url)"><span v-else>PDF</span></div>
+        <div style="min-width:0;flex:1">
+          <div class="btitle">{{ title(f) }}</div>
+          <div class="bmeta">读到第 {{ f.read_page }} / {{ f.total_pages || '?' }} 页 · {{ pct(f) }}%</div>
+          <div class="bar"><i :style="{width:pct(f)+'%'}"></i></div>
+        </div>
+      </div>
+    </div>
+  </template>
+
+  <h2>全部书籍（{{ groups.length }} 部 · {{ filtered.length }} 个文件）</h2>
+  <div class="chips" v-if="categories.length>=1">
+    <button class="chip" :class="{on:cat==='全部'}" @click="cat='全部'">全部</button>
+    <button class="chip" v-for="c in categories" :key="c" :class="{on:cat===c}" @click="cat=c">{{ c }}</button>
+  </div>
+  <div class="chips" v-if="langs.length>1">
+    <button class="chip" :class="{on:lang==='全部语言'}" @click="lang='全部语言'">全部语言</button>
+    <button class="chip" v-for="l in langs" :key="l" :class="{on:lang===l}" @click="lang=l">{{ l }}</button>
+  </div>
+  <div v-if="loading" class="msg">加载中…</div>
+  <div v-else-if="!files.length && !authError" class="msg">书架还是空的，点右上角「＋ 上传」或把 PDF 拖进来。</div>
+  <div v-else-if="!groups.length" class="msg">没有匹配的书。</div>
+  <div v-else class="grid">
+    <div class="book" v-for="g in groups" :key="g.work">
+      <div class="cover" @click="openReader(sel(g))"><img v-if="covers[sel(g).id] || sel(g).cover_url" :src="covers[sel(g).id] || (BASE + sel(g).cover_url)"><span v-else>PDF</span></div>
+      <div class="btitle" @click="openReader(sel(g))">{{ g.work }}</div>
+      <div class="bmeta">{{ g.category }}{{ g.variants.length>1 ? ' · ' + g.variants.length + ' 个版本' : '' }}</div>
+      <div class="vars" v-if="g.variants.length>1">
+        <button class="varbtn" v-for="v in g.variants" :key="v.id" :class="{on:sel(g).id===v.id}" @click.stop="picked[g.work]=v.id">{{ varLabel(v) }}</button>
+      </div>
+      <div class="bmeta">{{ sel(g).lang ? sel(g).lang + ' · ' : '' }}{{ fmtWords(sel(g)) }}{{ sel(g).total_pages ? ' · ' + sel(g).total_pages + ' 页' : '' }} · {{ fmtSize(sel(g).size) }}{{ sel(g).ann_count ? ' · ' + sel(g).ann_count + ' 条笔记' : '' }}</div>
+      <div class="bar" v-if="sel(g).read_page"><i :style="{width:pct(sel(g))+'%'}"></i></div>
+      <div class="bmeta" v-if="sel(g).read_page">已读 {{ pct(sel(g)) }}% · {{ sel(g).last_read_at }}</div>
+      <div class="ops">
+        <button @click.stop="download(sel(g))">下载</button>
+        <button @click.stop="startRename(sel(g))">重命名</button>
+        <button class="del" @click.stop="delFile(sel(g))">删除</button>
+      </div>
+      <div class="rename" v-if="renaming && renaming.id===sel(g).id">
+        <input v-model="renameName" @keyup.enter="doRename">
+        <button @click="doRename">保存</button>
+        <button @click="renaming=null">取消</button>
+      </div>
+    </div>
+  </div>
+</main>
+</div>
+<script>
+const { createApp, ref, computed, onMounted, watch } = Vue;
+createApp({
+  setup() {
+    const TOKEN = window.PDFVIEW_TOKEN || '';
+    const BASE = window.PDFVIEW_BASE || '';
+    const api = (path) => { const p = BASE + path; return TOKEN ? p + (p.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(TOKEN) : p; };
+    const files = ref(window.PDFVIEW_FILES || []); const covers = ref({});
+    const loading = ref(!(window.PDFVIEW_FILES && window.PDFVIEW_FILES.length)); const authError = ref(false); const dragging = ref(false);
+    const uploadMsg = ref(''); const uploadOk = ref(false); const uploading = ref(false);
+    const uploadPct = ref(0); const uploadName = ref('');
+    const renaming = ref(null); const renameName = ref('');
+    const query = ref(''); const sortKey = ref('recent');
+    const title = (f) => (f.filename || '').replace(/\.pdf$/i, '');
+    const fmtWords = (f) => { const n = Number(f.word_count || 0); if (!n) return ''; const unit = f.lang === '英文' ? '词' : '字'; return n >= 10000 ? (n / 10000).toFixed(1) + '万' + unit : n + unit; };
+    const pct = (f) => f.total_pages ? Math.min(100, Math.round(f.read_page * 100 / f.total_pages)) : 0;
+    const fmtSize = (n) => { n = Number(n || 0); const u = ['B','KB','MB','GB']; let i = 0; while (n >= 1024 && i < 3) { n /= 1024; i++; } return (i ? n.toFixed(1) : n) + ' ' + u[i]; };
+    const filtered = computed(() => {
+      let list = files.value.slice();
+      const q = query.value.trim().toLowerCase();
+      if (q) list = list.filter(f => title(f).toLowerCase().includes(q));
+      if (sortKey.value === 'recent') list.sort((a,b) => (b.last_read_at||'').localeCompare(a.last_read_at||'') || (b.upload_time||'').localeCompare(a.upload_time||''));
+      else if (sortKey.value === 'name_asc') list.sort((a,b) => title(a).localeCompare(title(b), 'zh'));
+      else list.sort((a,b) => (b.upload_time||'').localeCompare(a.upload_time||'') || b.id - a.id);
+      return list;
+    });
+    const cat = ref(localStorage.getItem('pdfview-cat')||'全部'); const lang = ref(localStorage.getItem('pdfview-lang')||'全部语言'); watch(cat,v=>localStorage.setItem('pdfview-cat',v)); watch(lang,v=>localStorage.setItem('pdfview-lang',v)); const picked = ref({});
+    const workOf = (f) => title(f).replace(/\s*\(1\)$/,'').split(/[：:]/)[0].split('-')[0].trim();
+    const catOf = (f) => f.category || ((w) => /治理|博弈|机制|本土|制度/.test(w) ? '制度与治理' : (/组织|行为|管理/.test(w) ? '组织行为' : '未分类'))(workOf(f));
+    const varLabel = (f) => { const t = title(f); const w = workOf(f); let rest = t.slice(w.length).replace(/^[：:\-\s]+/,'').trim(); if (/\(1\)$/.test(t)) return '副本'; return rest || '原版'; };
+    const categories = computed(() => [...new Set(filtered.value.map(f => catOf(f)))]);
+    const langs = computed(() => [...new Set(files.value.map(f => f.lang).filter(Boolean))]);
+    const groups = computed(() => {
+      const map = new Map();
+      for (const f of filtered.value) { const w = workOf(f); if (!map.has(w)) map.set(w, { work: w, category: catOf(f), variants: [] }); map.get(w).variants.push(f); }
+      let gs = [...map.values()];
+      if (cat.value !== '全部') gs = gs.filter(g => g.category === cat.value);
+      if (lang.value !== '全部语言') gs = gs.filter(g => g.variants.some(v => v.lang === lang.value));
+      return gs;
+    });
+    const download = (f) => { window.location.href = api('/api/download/' + f.id); };
+    const sel = (g) => g.variants.find(v => v.id === picked.value[g.work]) || g.variants.slice().sort((a,b) => (b.last_read_at||'').localeCompare(a.last_read_at||'') || b.id - a.id)[0];
+    const continueList = computed(() => files.value.filter(f => f.read_page > 0).sort((a,b) => (b.last_read_at||'').localeCompare(a.last_read_at||'')).slice(0, 8));
+    const loadFiles = async () => {
+      try {
+        const res = await axios.get(api('/api/files'));
+        if (typeof res.data !== 'object' || !res.data.ok) { authError.value = true; return; }
+        files.value = res.data.files || [];
+        renderCovers();
+      } catch (e) {
+        if (e.response && (e.response.status === 401 || e.response.status === 403)) authError.value = true;
+      } finally { loading.value = false; }
+    };
+    let pdfjs = null;
+    const renderCovers = async () => {
+      try {
+        if (!pdfjs) {
+          pdfjs = await import(BASE + '/pdfjs/build/pdf.mjs' + (TOKEN ? '?token=' + encodeURIComponent(TOKEN) : ''));
+          pdfjs.GlobalWorkerOptions.workerSrc = BASE + '/pdfjs/build/pdf.worker.mjs' + (TOKEN ? '?token=' + encodeURIComponent(TOKEN) : '');
+        }
+      } catch (e) { return; }
+      const queue = files.value.slice();
+      const worker = async () => {
+        while (queue.length) {
+          const f = queue.shift();
+          const key = 'cover-' + f.id + '-' + f.size;
+          try {
+            const cached = localStorage.getItem(key);
+            if (cached) { covers.value[f.id] = cached; continue; }
+          } catch (e) {}
+          try {
+            const doc = await pdfjs.getDocument({ url: api('/api/file/' + f.id), cMapUrl: BASE + '/pdfjs/web/cmaps/', cMapPacked: true, disableAutoFetch: false, disableStream: false, rangeChunkSize: 1048576, standardFontDataUrl: BASE + '/pdfjs/web/standard_fonts/' }).promise;
+            const page = await doc.getPage(1);
+            const vp = page.getViewport({ scale: 1 });
+            const scale = 240 / vp.width;
+            const v2 = page.getViewport({ scale });
+            const cv = document.createElement('canvas');
+            cv.width = Math.ceil(v2.width); cv.height = Math.ceil(v2.height);
+            await page.render({ canvasContext: cv.getContext('2d'), viewport: v2 }).promise;
+            const url = cv.toDataURL('image/jpeg', 0.72);
+            covers.value[f.id] = url;
+            try { localStorage.setItem(key, url); } catch (e) {}
+            await doc.destroy();
+          } catch (e) {}
+        }
+      };
+      await Promise.all([worker(), worker(), worker()]);
+    };
+    const uploadOne = async (file) => {
+      if (!/\.pdf$/i.test(file.name)) { uploadMsg.value = '只收 PDF：' + file.name; uploadOk.value = false; return; }
+      const fd = new FormData(); fd.append('file', file);
+      uploading.value = true; uploadPct.value = 0; uploadName.value = file.name;
+      try {
+        const res = await axios.post(api('/api/upload'), fd, { onUploadProgress: (ev) => { if (ev.total) uploadPct.value = Math.round(ev.loaded * 100 / ev.total); } });
+        if (res.data && res.data.ok) { uploadMsg.value = '已上传：' + res.data.filename; uploadOk.value = true; await loadFiles(); }
+        else { uploadMsg.value = '上传失败：' + ((res.data && res.data.error) || '未知错误'); uploadOk.value = false; }
+      } catch (e) {
+        const detail = (e.response && e.response.data && e.response.data.error) || '';
+        uploadMsg.value = '上传失败' + (detail ? '：' + detail : '。'); uploadOk.value = false;
+      } finally { uploading.value = false; }
+    };
+    const onPick = async (ev) => { const list = Array.from(ev.target.files || []); ev.target.value = ''; for (const f of list) await uploadOne(f); };
+    const onDrop = async (ev) => { dragging.value = false; for (const f of Array.from(ev.dataTransfer.files || [])) await uploadOne(f); };
+    const openReader = (f) => { window.open(api('/reader/' + f.id), '_blank'); };
+    const startRename = (f) => { renaming.value = f; renameName.value = f.filename; };
+    const doRename = async () => {
+      const f = renaming.value; if (!f) return;
+      try {
+        const res = await axios.post(api('/api/rename'), { id: f.id, name: renameName.value });
+        if (res.data && res.data.ok) { renaming.value = null; await loadFiles(); }
+        else uploadMsg.value = '重命名失败：' + ((res.data && res.data.error) || '');
+      } catch (e) { uploadMsg.value = '重命名失败。'; }
+    };
+    const delFile = async (f) => {
+      if (!confirm('确定要删除《' + title(f) + '》吗？文件、进度与笔记都会删掉，不可恢复。')) return;
+      try {
+        const res = await axios.post(api('/api/delete'), { id: f.id });
+        if (res.data && res.data.ok) await loadFiles();
+        else uploadMsg.value = '删除失败：' + ((res.data && res.data.error) || '');
+      } catch (e) { uploadMsg.value = '删除失败。'; }
+    };
+    onMounted(() => { if (files.value.length) { loading.value = false; (window.requestIdleCallback || setTimeout)(() => renderCovers()); } else loadFiles(); });
+    return { BASE, files, covers, loading, authError, dragging, uploadMsg, uploadOk, uploading, uploadPct, uploadName, renaming, renameName, query, sortKey, filtered, continueList, title, pct, fmtSize, onPick, onDrop, openReader, startRename, doRename, delFile, cat, lang, langs, picked, categories, groups, fmtWords, sel, varLabel, download };
+  }
+}).mount('#app');
+</script>
+</body>
+</html>
