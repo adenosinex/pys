@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI 伴读</title>
+<link rel="stylesheet" href="./vendor/pico.classless.min.css">
+<script defer src="./vendor/alpine.min.js"></script>
+<style>
+:root{--bg:#f7f3ea;--surface:#fffdf7;--text:#24211c;--muted:#6f675c;--border:#ddd2c2;--accent:#7a4b21}
+html[data-theme="dark"]{--bg:#171512;--surface:#211e1a;--text:#eee7da;--muted:#b8aa98;--border:#3a342c;--accent:#d8a35d}
+body{background:var(--bg);color:var(--text);font-family:var(--reader-font,system-ui,sans-serif)}
+main{max-width:780px;margin:auto;padding:1.2rem 1rem 3rem}
+.book{display:block;border:1px solid var(--border);background:var(--surface);border-radius:.6rem;padding:.8rem 1rem;margin:.6rem 0;color:var(--text);text-decoration:none}
+.book small{display:block;color:var(--muted)}
+.bookrow{display:flex;gap:.5rem;align-items:stretch;margin:.6rem 0}
+.bookrow .book{flex:1;margin:0;min-width:0}
+.dlbtn{align-self:center;white-space:nowrap;border:1px solid var(--border);background:var(--surface);color:var(--accent);border-radius:.6rem;padding:.55rem .8rem;text-decoration:none;font-size:.9em}
+.row{display:flex;justify-content:space-between;gap:1rem;align-items:center;margin:.5rem 0}
+.links a{margin-right:1rem}
+.cathead{display:flex;justify-content:space-between;align-items:center;width:100%;background:none;border:none;border-bottom:1px solid var(--border);color:var(--text);font:inherit;font-weight:600;padding:.6rem .2rem;margin:.8rem 0 .2rem;cursor:pointer;text-align:left}
+.cathead .chev{color:var(--muted);font-weight:400}
+.cathead .cnt{color:var(--muted);font-weight:400;font-size:.85em}
+</style>
+</head>
+<body>
+<main x-data="home()" x-init="init()">
+<h1>AI 伴读</h1>
+<p>选择书籍开始阅读。</p>
+<input type="search" placeholder="搜索书名 / 作者" x-model="q" aria-label="搜索书籍">
+<div>
+<template x-for="g in groups()" :key="g.kind">
+<div>
+<h2 x-text="g.label"></h2>
+<template x-for="c in g.cats" :key="c.name">
+<div>
+<button type="button" class="cathead" @click="toggleCat(g.kind,c)" :aria-expanded="isOpen(g.kind,c)"><span><span x-text="c.name"></span> <span class="cnt" x-text="c.books.length + ' 本'"></span></span><span class="chev" x-text="isOpen(g.kind,c) ? '收起' : '展开'"></span></button>
+<div x-show="isOpen(g.kind,c)">
+<template x-for="b in c.books" :key="b.id">
+<div class="bookrow"><a class="book" target="_blank" rel="noopener" :href="'./?book='+b.id"><span x-text="b.title"></span><small x-text="[b.author,b.pub_year,badge(b),'已生成 '+b.done+'/'+b.total,b.has_intro?'有导读':''].filter(Boolean).join(' · ')"></small></a><a class="dlbtn" :href="'api/export-md?book='+b.id" download title="下载 Markdown">下载 MD</a></div>
+</template>
+</div>
+</div>
+</template>
+</div>
+</template>
+<p x-show="loaded && !filtered().length">没有匹配的书籍。</p>
+</div>
+<h2>设置</h2>
+<div class="row"><span>主题</span><select x-model="prefs.theme" @change="save()"><option value="paper">纸面</option><option value="dark">夜间</option></select></div>
+<div class="row"><span>字体</span><select x-model="prefs.fontFamily" @change="save()"><option value="default">默认字体</option><option value="serif">衬线</option></select></div>
+<div class="row"><span>字号</span><input type="range" min="15" max="22" step="1" x-model.number="prefs.fontSize" @input="save()"></div>
+<div class="row"><span>证据标签</span><input type="checkbox" x-model="prefs.showTags" @change="save()"></div>
+<h2>入口</h2>
+<p class="links"><a href="./import">AI 导入接口</a> · <a href="./distill">AI 精简（古文专属）</a> · <a href="./distill-general">AI 精简（通用）</a> · <a href="./dehydrate">AI 脱水（现代技术实务）</a> · <a href="./intro">书籍简介（分析型导读）</a></p>
+</main>
+<script>
+function home(){return{books:[],q:'',loaded:false,catOpen:{},prefs:{theme:'paper',fontFamily:'default',fontSize:18,showTags:true,v:2},
+init(){try{Object.assign(this.prefs,JSON.parse(localStorage.getItem('bc_prefs')||'{}'))}catch(e){}try{this.catOpen=JSON.parse(localStorage.getItem('bc_cat_open')||'{}')}catch(e){}this.apply();try{const c=JSON.parse(localStorage.getItem('bc_books')||'null');if(c&&c.books){this.books=c.books;this.loaded=true}}catch(e){}fetch('api/books').then(r=>r.json()).then(d=>{const t=JSON.stringify(d);if(t!==localStorage.getItem('bc_books')){this.books=d.books||[];try{localStorage.setItem('bc_books',t)}catch(e){}}this.loaded=true}).catch(()=>{this.loaded=true})},
+isOpen(kind,c){if(this.q.trim())return true;const k=kind+'/'+c.name;return k in this.catOpen?!!this.catOpen[k]:c.books.length<6},
+toggleCat(kind,c){const k=kind+'/'+c.name;this.catOpen={...this.catOpen,[k]:!this.isOpen(kind,c)};localStorage.setItem('bc_cat_open',JSON.stringify(this.catOpen))},
+badge(b){if(b.class==='dehydrate')return (b.kinds||[]).includes('dehydrate')?'脱水版':'脱水分类 · 现版精简（脱水版待导入）';if((b.also_kinds||[]).includes('companion'))return '另有伴读版';if((b.also_kinds||[]).includes('distill'))return '另有精简版';return ''},
+filtered(){const q=this.q.trim().toLowerCase();return this.books.filter(b=>!q||(b.title+' '+b.author+' '+b.id).toLowerCase().includes(q))},
+groups(){const rows=this.filtered();const kindOrder=[['dehydrate','脱水'],['distill','精简'],['companion','伴读'],['pdf_only','仅PDF']];const catOrder={'政治与治理':0,'社会与组织':1,'修身与家书':2,'管理寓言':3,'先秦诸子':0,'兵家与军政':1,'史学与政论':2,'思想与修身':3,'文论':4,'未分类':99};return kindOrder.map(([kind,label])=>{const inKind=rows.filter(b=>(b.kind||'companion')===kind);const cats={};inKind.forEach(b=>{const c=b.category||'未分类';(cats[c]=cats[c]||[]).push(b)});return{kind,label,cats:Object.keys(cats).sort((a,b)=>(catOrder[a]??50)-(catOrder[b]??50)).map(name=>({name,books:cats[name]}))}}).filter(g=>g.cats.length)},
+apply(){document.documentElement.dataset.theme=this.prefs.theme==='dark'?'dark':'';document.documentElement.style.setProperty('--reader-size',this.prefs.fontSize+'px');document.documentElement.style.setProperty('--reader-font',this.prefs.fontFamily==='serif'?'Georgia,"Songti SC","SimSun",serif':'-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif')},
+save(){localStorage.setItem('bc_prefs',JSON.stringify(this.prefs));this.apply()}}}
+</script>
+</body>
+</html>

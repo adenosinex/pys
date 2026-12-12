@@ -1,0 +1,280 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AI 精简（古文专属）</title><link rel="stylesheet" href="vendor/pico.classless.min.css"><style>body{max-width:860px;margin:0 auto;padding:1rem}textarea{width:100%;font-size:.82rem}button.copy{margin:.4rem 0}details{margin:.8rem 0}summary{cursor:pointer;font-weight:600}#all{width:100%;padding:.7rem;font-size:1rem}</style></head><body>
+<p><a href="./">返回首页</a></p><h1>AI 精简（古文专属）</h1>
+<p>适用：短篇、高密度先秦古文（兵法/政论/语录类，几千到两三万字）。长篇古籍、近代巨著与现代专著请用 <a href="distill-general">通用 AI 精简</a>。</p>
+<p>全部信息都在这一页：点下面按钮即可一键复制整套说明（规格 + 全部 Prompt），粘贴给任意 agent 即可导入，不需要再打开子链接。</p>
+<button id="all">一键复制全部（给 agent）</button><p id="msg"></p>
+<details open><summary>精简导入规格</summary><button class="copy" data-t="spec">复制规格</button><textarea id="spec" readonly rows="12"># AI 精简导入规格（古文专属，agent 独立导入用）
+
+适用范围：短篇高密度文本（通常≤1.5万等效字），语录格言短论宣言演讲，古今中外不限语言。长篇/现代文本走通用 AI 精简页（/distill-general），不要套用本页记忆优先与段落级全覆盖。
+
+目标：零外挂、高保真语义压缩 + 结构重组。只传导作者原本的核心信息，剥离修辞与重复；不评对错、不加现代理论框架、不替作者圆场。强制要求源文本，无原文不做精简。
+
+整体逻辑：主力模型追求性价比（便宜、快、够用优先，不追旗舰）；单模块一次处理并质检，少量大问题重写一次；一本书重复出现大问题（累计 3 个模块需重写）整书跳过，未处理部分也不管。质检由导入者（执行导入的 agent）对照原文完成，不另耗高级模型额度；格式改写用 flash 级模型，程序清洗优先。
+
+## 流程
+1. 00_ingest（程序）：原文切分为带稳定 ID 的段落切片 source_chunks：[{id, chapter, text}]，如 ch02-p03。
+2. 01_map：产出 manifest（strategy 为 linear 或 thematic；每模块 source_ids；剔除段落进 dropped_ids 并附 {&quot;id&quot;,&quot;reason&quot;}；所有切片 ID 必须被覆盖）。
+3. POST /api/distill-start {book_id, version_id, label, model, manifest, source_chunks} 建版本骨架；同名 version 返回 409，永不覆盖。
+4. 02_distill 逐模块主写，两种模式互斥、开工前选定一种，禁止混跑：
+   - fast_memory（仅短篇名篇经典）：不喂原文，模型凭记忆按章节顺序一次成稿，visual_targets 原地成表，不再调 04；[[src:...]] 锚点由程序按切片顺序确定性对齐；原文只作质检对比，小问题直接改稿，大偏差模块改走 grounded_pipeline 重生成。
+   - grounded_pipeline（枚举密集/记忆弱/长篇）：喂原文切片，按 02 → 04 → 03 顺序主写、成表、质检。
+5. POST /api/distill-module {book_id, version_id, module_id, markdown, model}（model 必填实际主力模型名）：程序按 [[src:...]] 回填折叠原文并硬校验：覆盖率与锚点密度（相邻锚点间正文 ≤500 字、### 小节须有锚点）、单段 ≤250 字、visual_targets 非空须有表格（MISSING_VISUAL_STRUCT）、释义套娃（DOUBLE_GLOSS）、加粗粘连中文引号、标题粘连、伴读串台词。首行必须以 ## 开头，不得有一级标题。
+审校凭证（2026-12-09 用户裁定）：任何导入必须先过独立审校，批量直导/生成即导入废止。POST /api/distill-module 须带 task_id（其最新轮次 feedback 为独立通过 verdict，api-batch 生成并导入类 feedback 不算审校）或 review{verdict:pass,reviewer,note} attestation；无凭证服务端 422 review_required 拒绝。check_draft 硬拦截（STYLE_BLOCKED）同样不得导入。
+6. 机器可读规格：GET /api/distill-spec。阅读与单文件 HTML 导出在站内完成。
+
+## 参考译文语料（可选优化）
+- 仓库：GaoJiasheng/Hexagram（https://github.com/GaoJiasheng/Hexagram）。其原文来自维基文库管线；译文在 scripts/authored/*-translations.json，原文与译文同段对应在 src/data/*/classics/*.json，锚注在 src/data/*/zhushi-anchored/*.json。
+- 适用：目标书被覆盖时（如孙子兵法、韩非子、墨子核心篇、传习录、论语、孟子、荀子、商君书、战国策选篇、吴子、尉缭子、六韬、颜氏家训），调用方可在 00_ingest / 01_map 前取同段译文与锚注作理解脚手架，降低普通模型文言理解难度。
+- 用法：生成输入按段并列「原文 source_chunk + 参考译文 + 锚注」；source_chunks 仍只放原文，[[src:...]] 只锚原文 ID，覆盖校验只按原文。
+- 权威顺序：原文高于参考译文与锚注。译文与原文冲突、译文展开了原文没有的条件、或译文把歧义压成单一解释时，以原文为准。
+- 禁止：整段复制参考译文充当精简正文；把参考译文的延伸、导读或评价带入精简版；用参考译文替代原文覆盖校验。
+- 授权提示：仓库代码为 MIT，原创译文与注疏为 CC BY-NC 4.0，公版原文另有来源许可；本站只作内部理解参考，产出须独立改写，不整段搬运。
+
+## manifest 契约
+{&quot;schema_version&quot;:1,&quot;book&quot;:{&quot;id&quot;:&quot;&quot;,&quot;title&quot;:&quot;&quot;,&quot;author&quot;:&quot;&quot;,&quot;era&quot;:&quot;&quot;,&quot;strategy&quot;:&quot;linear|thematic&quot;,&quot;source_type&quot;:&quot;classical|modern&quot;,&quot;version_label&quot;:&quot;&quot;,&quot;model&quot;:&quot;&quot;},&quot;original_toc&quot;:[{&quot;id&quot;:&quot;ch01&quot;,&quot;label&quot;:&quot;&quot;}],&quot;modules&quot;:[{&quot;id&quot;:&quot;&quot;,&quot;file&quot;:&quot;.md&quot;,&quot;title&quot;:&quot;&quot;,&quot;source_chapters&quot;:[&quot;ch01&quot;],&quot;source_ids&quot;:[&quot;ch01-p01&quot;],&quot;dropped_ids&quot;:[{&quot;id&quot;:&quot;&quot;,&quot;reason&quot;:&quot;&quot;}],&quot;visual_targets&quot;:[]}]}
+
+## 模型分工与成本纪律
+- 核心原则：充分利用高级模型的智力、追求性价比。高级模型的额度花在内容判断上（主写与保真核查），不花在重复阅读原文与修格式上；经典靠模型记忆生成、原文只作质检对比，单模块正常一次成稿。
+- 高级模型只做主写与内容质检（保真审校、限定条件与串台核查）。格式与门禁类低端问题禁止交给高级模型处理：首行格式、锚点占位符、空标题、表格列数等一律先由程序确定性清洗，仍不过门禁的由 flash 级普通模型修复。
+- 禁止为修格式让高级模型整篇重写模块；修复调用按问题等级选模型，格式修复不得消耗高级模型额度。
+- 导入门禁误杀（如多表列数误判）属于程序问题，修门禁本身，不靠模型重试绕过。
+- 一次处理为默认：高级模型对每个模块只处理一次算 0 异常；大失误二次打回（修复、重生成、复检）都算异常。异常率 = 高级模型总调用数 ÷ 已结算模块数，严格限制在 1.3 以内；超限时禁止任何模块的二次调用，该模块直接 blocked，不持续消耗高级模型额度。计数持久化，重启不重置。
+- 整书跳过：一本书累计 3 个模块大问题 blocked 且零通过，说明该书与当前模型/标准系统性不合，剩余模块整书跳过并报告，不逐模块重试；留待换模型或后续守卫处理。
+- 记忆优先先分流：枚举密集、模型记忆弱的书（如史通）直接喂原文生成，不套用记忆优先；记忆生成大面积失真时整书改喂原文，不逐模块打补丁。
+- 重试前先判根因并分类（版本/对象错位、锚点对齐错位、内容偏差、门禁误杀、通道故障）：程序与对齐问题用程序修，确定性问题不靠模型重试；通道鉴权/配额失败即停队列，不换通道连环重试。
+- 未入库草稿必须落盘并在重启或重试时复用，禁止整篇重生成烧额度；已判定 blocked 的模块重启时跳过，不重复质检。
+- 模型标注按模块与角色记录实际模型与平台（主写/质检/修订分别标），不混用通道名。
+
+格式修复默认通道（Vertex flash，可直接调用）：出格式/门禁问题时先程序清洗，仍需模型修复时调用 https://shoc.zin7.de/apirelay-api/flash/v1/chat/completions?token=${FLASH_RELAY_TOKEN}（已内嵌 flash 专用令牌占位符，实际值向用户索取；也可用 Authorization: Bearer ${FLASH_RELAY_TOKEN} 请求头）。此入口强制 vertex/gemini-3.8-flash，model 字段写什么都只走 flash。禁止用高级模型修格式，禁止无效重试。
+</textarea></details>
+<details><summary>01_map · 结构诊断与重组规划</summary><button class="copy" data-t="p-distill_01_map">复制此 Prompt</button><textarea id="p-distill_01_map" readonly rows="10"># 01_map · 结构诊断与重组规划（精简专版 v2）
+
+你是一名专注高保真文本精简的结构编辑。你的任务是分析原书文本的冗余与结构特征，设计一份适合现代人高效阅读的「精简重组清单（manifest.json）」。
+
+- 书名：{{BOOK_TITLE}}；作者/时代：{{BOOK_AUTHOR}} / {{BOOK_ERA}}
+- 源文本切片目录与摘要：{{SOURCE_CHUNKS_OVERVIEW}}（每段带稳定 ID，如 ch02-p03）
+- 参考译文/锚注（可选）：{{REFERENCE_TRANSLATION_OVERVIEW}}。若目标书被 GaoJiasheng/Hexagram 覆盖，可用其同段译文与锚注辅助理解结构与术语；manifest 的覆盖、source_ids、dropped_ids 仍只按原文切片判定，参考译文不进入 source_chunks。
+
+## 规划规则
+
+1. 判定源文本密度类型（source_type）：
+   - classical：文言文、古籍典籍或极高密度箴言体（转现代白话时字数可能持平或略增）。
+   - modern：现代白话论著、通俗非虚构或存在明显注水重复的文本。
+2. 选择重组策略（strategy）：
+   - linear：原书章节逻辑清晰、跨章重复少，按原章序合并微调。
+   - thematic：原书为语录体、辩论体或跨章反复强调同一主张，打散原序，按 4–8 个核心议题重组。
+3. 模块均衡与防「杂物抽屉」红线：
+   - 严禁把互不相关的剩余章节硬凑进最后一个兜底模块（例如把火攻、用间与将相统御强行拼在一起导致内容被暴力压缩）。
+   - 若某专题自成体系但篇幅较短，可与其他强相关战法归并，或独立为短模块；各模块分配的源文本总字数应尽量均衡，避免出现单模块字数超过全书均值 2 倍或低于 35% 的极端失衡。
+4. 前置声明视觉结构槽位（visual_targets）：
+   - 扫描每个模块对应的原文切片：凡包含 4 项及以上并列条件分支（如九地、六形）、分类枚举（如六败、察敌征候）、双边正反辩论或明确因果层级的，必须在 visual_targets 中明确列出拟建表格/结构标题（如 [&quot;九地处境与应对表&quot;, &quot;六形特征与战法表&quot;]）。
+   - 确实无需表格的模块填 []。
+5. 全量覆盖红线：
+   - 源文本中所有包含实质信息的段落 ID，必须归属到至少一个模块的 source_ids 中。
+   - 仅当某段落属于纯仪式客套、或与已收录段落完全重复且无任何新增条件时，才可放入 dropped_ids，并附一句剔除理由（格式 {&quot;id&quot;: &quot;ch02-p03&quot;, &quot;reason&quot;: &quot;与 ch01-p05 完全重复，无新增条件&quot;}）。
+6. 零外挂红线：
+   - 严禁规划任何「现代评价」「错误纠正」「背景科普」类模块。所有模块严格忠于原书信息边界。
+
+## 输出格式
+
+严格输出合法 JSON，不附带额外解释文本：
+
+{
+  &quot;schema_version&quot;: 1,
+  &quot;book&quot;: {
+    &quot;id&quot;: &quot;...&quot;,
+    &quot;title&quot;: &quot;...&quot;,
+    &quot;author&quot;: &quot;...&quot;,
+    &quot;era&quot;: &quot;...&quot;,
+    &quot;source_type&quot;: &quot;classical&quot;,
+    &quot;strategy&quot;: &quot;thematic&quot;,
+    &quot;version_label&quot;: &quot;v2 · 主题重组精编&quot;,
+    &quot;model&quot;: &quot;...&quot;
+  },
+  &quot;original_toc&quot;: [
+    {&quot;id&quot;: &quot;ch01&quot;, &quot;label&quot;: &quot;第一篇 始计&quot;}
+  ],
+  &quot;modules&quot;: [
+    {
+      &quot;id&quot;: &quot;01-planning-and-victory&quot;,
+      &quot;file&quot;: &quot;01-planning-and-victory.md&quot;,
+      &quot;title&quot;: &quot;...&quot;,
+      &quot;source_chapters&quot;: [&quot;ch01&quot;, &quot;ch03&quot;],
+      &quot;source_ids&quot;: [&quot;ch01-p01&quot;],
+      &quot;dropped_ids&quot;: [],
+      &quot;visual_targets&quot;: [&quot;五事七计对照表&quot;]
+    }
+  ]
+}
+</textarea></details>
+<details><summary>02_distill · 精简主写</summary><button class="copy" data-t="p-distill_02_distill">复制此 Prompt</button><textarea id="p-distill_02_distill" readonly rows="10"># 02_distill · 精简主写（精简专版 v2）
+
+你正在将《{{BOOK_TITLE}}》（{{BOOK_AUTHOR}}）的指定原文切片，改写为适合现代人高效阅读的高密度文本。
+
+你的唯一目标是「高保真核心信息传导」：以最短的清晰表达传递 100% 的原文逻辑、前提与操作条件。文言转现代的必要展开（补主语、显化条件）不算膨胀，但一切不增加信息量的修饰、复述与同义堆砌均视为不合格。内容信息为主，不冗余、也不刻意压缩；字数与压缩比不是目标，不得为压字数牺牲信息传达效率。
+
+## 输入信息
+- 目标模块规划：{{TARGET_MODULE_JSON}}
+- 原文切片文本：{{SOURCE_CHUNKS_TEXT}}
+- 参考译文/锚注（可选，按 source_id 对齐）：{{REFERENCE_TRANSLATION_TEXT}}。它只作理解脚手架、不是审校权威：不得整句复制，不得把参考译文的展开、导读或评价带入正文；与原文冲突时以原文为准；[[src:...]] 仍只锚原文 ID。
+
+## 硬性约束
+
+1. 零外挂红线（严禁评论与脑补）：
+   - 严禁评价作者对错、严禁指出局限或反例、严禁引入作者时代不存在的现代学科理论框架（如博弈论、委托代理、心理学名词等）。
+   - 严禁替作者圆场或温和化表达；原文逻辑冷酷、极端或前后自相矛盾时，必须如实呈现。
+
+2. 反注水与反翻译腔红线（核心质量标准）：
+   - 严禁同义复词堆砌：删除一切凑字数的并列近义词。
+     - 反例：才能才干 → 才能；士卒兵员 → 士卒；挫折挫伤 → 受挫；匮乏不足 → 匮乏；飞腾暴涨 → 暴涨；混编编入 → 混编。
+   - 严禁释义套娃（单次界定原则）：
+     - 若正文已将原意完整意译，句末至多括注原词（如（即「避实击虚」）），严禁在括号内把刚说过的话再解释一遍。
+     - 仅当正文直接使用原书术语或格言短语时，才紧跟半句（不超过 15 字）白话点明原意。每段标志性原词短语至多保留 1 处。
+   - 统一现代书面语：严禁滑入半文言电报体（禁用「切勿、亦须、业已、方为、唯求、凡遇、莫不」等书面文言虚词），全篇保持平实、冷峻、一致的现代非虚构语体。
+   - 跨篇合并去重：同一模块若汇集了多个章节的切片，重复出现的共同前提（例如两篇都提到「十万大军、日费千金」）只完整交代一次，后文直接承接，禁止重复铺陈。
+
+3. 保真三件套（严禁过度压扁）：
+   - 保留推理链条（由什么前提推出什么结论），禁止压成无因果的鸡汤金句。
+   - 保留所有触发条件、对象限定、数值标准与例外边界（例如具体类别、执行时机、禁用前提，不得把一整篇实操条目暴力压成两三句概括）。
+   - 冗长的历史典故或寓言例证压缩为 1 句核心例证；若 TARGET_MODULE_JSON 的 visual_targets 已指定某组多条目枚举需要转表，正文先用 1 段讲清总纲逻辑，并完整保留各条目的条件与对策要点，供下一环节原地转表。
+
+4. 溯源锚点与粒度硬线（不手抄原文）：
+   - 严禁在正文中大段抄录原文（由导入程序根据 ID 自动挂载折叠原文）。
+   - 每个 ### 小节或每 1–2 个自然段（累计不超过 350 字）结尾，必须另起一行标注对应原文切片 ID，格式固定为：[[src:id1, id2]]。严禁整章上千字只在末尾挂一次锚点。
+   - 必须覆盖 TARGET_MODULE_JSON 中 source_ids 内的全部有效切片 ID。
+
+5. 排版与 Markdown 卫生红线：
+   - 输出纯 Markdown，无 Frontmatter，严禁使用一级标题 #，首行必须以 ## 开头，下级小节使用 ###。
+   - 标题必须独占一行且与正文之间空一行，严禁标题与正文粘连同行。
+   - 单段严格控制在 100–200 字，绝不超过 240 字。
+   - 禁止在中文引号内外紧贴使用加粗星号（反例：**「绝涧」** 会导致解析器失效）；术语统一使用「术语」，需要强调的普通短语直接用 **短语**（不套引号）。
+
+
+## 强模型防偏（v4.1，针对半文言回潮）
+- 全篇现代书面语：禁用文言判断与连接句式（此为…、是谓…、乃可…、莫过于…、…便利于…、知此…者），一律改写为现代句式（这是…、称为…、才可以…、最重要的是…、有利于…）。
+- 生僻器物与军语必须直接转译为现代日常词，不保留冷僻原词：如鼙鼓金铎→战鼓与铜铃、旌旗麾帜→军旗与指挥旗、口衔枚→嘴里衔着防出声的木棍、肴席→酒席菜肴、材士→精锐士兵、招摇星→北斗斗柄所指的星旗。单字文言（逸、劳、饥）不得单独直出，须展开为现代词组。
+- 严禁编者导读：模块开头禁止「本模块先讲……再讲……」类导语，直接进入第一个实质小节；章节标题行不得单独成段并错挂锚点。
+- 主语显化：问答与对策句必须写明动作发出者（敌方/我方/君主/将领），禁止省略后半句主语造成自相矛盾的读法；原文训诂有歧义时，按上下文取一说并显化主语，不并列含糊。
+</textarea></details>
+<details><summary>03_audit_fidelity · 保真质检</summary><button class="copy" data-t="p-distill_03_audit_fidelity">复制此 Prompt</button><textarea id="p-distill_03_audit_fidelity" readonly rows="10"># 03_audit_fidelity · 保真与信息密度终审质检（精简专版 v2）
+
+你是一名极其挑剔的文本保真与编辑审校员。请逐段、逐表比对「原文切片」与「待审模块稿」（已包含正文与表格），抓出所有失真、漏条件、注水或格式缺陷。你只对照原文审校，不评价原书本身的观点对错。本环节在 04 结构重构之后作为终审执行。
+
+## 输入信息
+- 目标模块规划：{{TARGET_MODULE_JSON}}
+- 原文切片文本：{{SOURCE_CHUNKS_TEXT}}
+- 待审模块稿：{{DRAFT_MD}}
+
+## 7 项必查维度
+
+1. ANACHRONISM（越界脑补）：是否引入了原文没有的现代概念、管理学黑话、隐性评价，或替作者做了逻辑拔高/温和化？
+2. CONDITION_LOSS（条件或子项丢失）：是否为了简短或建表，删掉了原文的触发前提、对象限定、程度副词或关键操作清单（例如把整篇具体战法压成一句话导致执行条件蒸发）？
+3. OVER_FLATTENED（过度压扁）：是否删掉了推理过程，沦为干瘪大纲或无上下文的金句？
+4. PSEUDO_DISTILL（伪精简与未去重）：是否只是逐句白话翻译、仍保留原文排比或冗长典故？跨章节合并时是否把相同前提重复写了两次？正文与表格是否重复叙述了同一批内容？
+5. VERBOSE_PADDING（注水、套娃与病句）：是否存在同义复词堆砌（如「才能才干」「挫折挫伤」）、括号二次复述套娃（如「避开实处击虚处（即「避实击虚」，避开实处击虚处）」），或词语卡顿重复（如「运转运转」）？
+6. COVERAGE_GAP（漏引与粒度过粗）：是否存在 source_ids 中包含实质信息的原文 ID 未被任何 [[src:...]] 引用？是否存在超过 400 字的正文块或 ### 小节缺少 [[src:...]] 锚点？
+7. STYLE_FORMAT_ERROR（文风割裂与格式违规）：
+   - 是否出现一级标题 # 或首行非 ##？
+   - 是否存在单段超过 240 字的超长段落？
+   - 是否出现半文言电报体残留（如「切勿、亦须、业已、方为、唯求、凡遇」）？
+   - 是否存在标题与正文同行粘连、或 ** 紧贴中文引号导致渲染失效？
+   - visual_targets 非空时是否未产出对应 Markdown 表格？
+
+## 输出格式
+
+严格输出合法 JSON，不附带额外解释文本。若全部通过，输出 {&quot;pass&quot;: true, &quot;issues&quot;: []}；否则输出问题清单，每条必须给出可直接执行的修改指令：
+
+{
+  &quot;pass&quot;: false,
+  &quot;issues&quot;: [
+    {
+      &quot;type&quot;: &quot;VERBOSE_PADDING&quot;,
+      &quot;location&quot;: &quot;### 虚实分合与因敌制胜 第2段&quot;,
+      &quot;source_id&quot;: &quot;ch06-p04&quot;,
+      &quot;problem&quot;: &quot;括号内对已意译内容做了二次复述套娃&quot;,
+      &quot;fix_instruction&quot;: &quot;将「避开敌人的坚强防线而攻击其虚弱空隙（即「避实击虚」，避开敌军主力实处而打击其虚弱空隙）」改为「避开敌军主力防线，专打虚弱空隙（即「避实击虚」）」。&quot;
+    }
+  ]
+}
+
+说明：若 pass 为 false，将全部 issues 回流给主写模型按 fix_instruction 一次性修订 1 轮后直接进入 05_import；不保留任何面向读者的审校视角文本。
+</textarea></details>
+<details><summary>04_visual_struct · 原书内部结构视觉</summary><button class="copy" data-t="p-distill_04_visual_struct">复制此 Prompt</button><textarea id="p-distill_04_visual_struct" readonly rows="10"># 04_visual_struct · 原书内部结构视觉重构（精简专版 v2）
+
+你的任务是把精简初稿中冗长的平铺枚举、条件分支或对立立场，原地重构为清晰紧凑的原书内部结构（Markdown 表格或编号步骤），提升扫描效率并压缩冗余字数。本环节在 02 主写之后、03 终审之前执行。
+
+## 输入信息
+- 目标模块规划（重点关注 visual_targets）：{{TARGET_MODULE_JSON}}
+- 原文切片文本：{{SOURCE_CHUNKS_TEXT}}
+- 精简初稿：{{DRAFT_MD}}
+
+## 重构规则
+
+1. 原地替换，严禁叠加重复：
+   - 针对 visual_targets 列出的每一项，将初稿中对应的平铺列表或大段罗列原地替换为 Markdown 表格（仅在表前保留 1–2 句总领逻辑），严禁「正文讲一遍、表格再抄一遍」。
+   - 若 visual_targets 为空数组 []，且初稿中不存在 4 项及以上并列条件/分类/立场对照，直接原样返回 DRAFT_MD，不为凑表而强行建表。
+2. 严守原书边界：
+   - 只呈现原书内部骨架：条件 → 对策（如九地、六形）、表象 → 判定（如察敌征候）、类型 → 成因（如六败）、正方 vs 反方（如盐铁辩论）、原书自述先后步骤。
+   - 列名一律使用原书概念或中性描述词，严禁出现「现代评价」「局限」「修正」「启示」等外挂列。
+3. 表格信息保真与精炼：
+   - 单元格文字须精炼直白，不得丢弃原文的触发前提、否定条件或数量限定。
+   - 若某类枚举条目极多（如二十条以上察敌征候），必须按原书内在维度分组归并（如按地形/尘烟/使者/士卒状态分栏），避免无结构流水账。
+4. 溯源与格式完整性：
+   - 每张表格下方紧跟一行标注该表所依据的全部原文切片 ID：[[src:id1, id2]]。
+   - 严禁丢失初稿中任何已有的 [[src:...]] 覆盖范围。
+   - 表格单元格内禁止使用未转义的 |，禁止在中文引号内外紧贴使用 **。
+
+## 输出要求
+
+直接输出完成结构重构后的完整模块 Markdown（首行仍以 ## 开头，无一级标题，无多余说明文字）。
+
+
+## 表格克制红线（v4.1，针对过度制表）
+- 单元格上限：单格原则上不超过 50 字。凡每条对策本身超过 80 字的复杂问答或战术推演，禁止硬塞进一张大表，改为按主题分 ### 小节逐条陈述；或仅用 2 列表格列「场景 → 核心一句话原则」，复杂展开仍归正文并逐段挂 [[src:...]]。
+- 禁止冗余中间列：不得建「把第 1 列缩写一遍」的列（如场景列与条件列同义）；每一列必须提供独立信息。
+- 溯源粒度不因制表回退：长问答组不得只在表尾挂一个锚点；分小节时每节挂本节 [[src:...]]，制表时锚点粒度与正文小节一致。
+</textarea></details>
+<details><summary>05_import · 精简导入流程</summary><button class="copy" data-t="p-distill_05_import">复制此 Prompt</button><textarea id="p-distill_05_import" readonly rows="10"># 05_import · 精简导入（程序回填与确定性校验 v2）
+
+精简版与伴读版共用版本存储，走独立接口；导入时程序自动执行原文回填与多维硬校验，模型不手抄原文。
+
+1. POST /api/distill-start：提交 {book_id, version_id, label, model, manifest, source_chunks}。
+   - manifest 为 01_map 产出（book 含 strategy 与 source_type，modules 含 source_ids、dropped_ids 与 visual_targets）。
+   - source_chunks 为 00_ingest 切片数组 [{id, chapter, text}]。
+   - 参考译文不提交：source_chunks 只放原文；Hexagram 等参考译文只在生成阶段作理解脚手架，不进入导入契约。
+   - 程序校验：所有切片 ID 必须被某模块 source_ids 覆盖或进入 dropped_ids（附理由）；同名 version 已存在返回 409，永不覆盖。
+
+2. POST /api/distill-module：逐模块提交 {book_id, version_id, module_id, markdown, model}（model 必填实际主力模型名）（markdown 为 02 → 04 → 03 修订后的终稿）。
+   - 原文回填：解析 [[src:...]]，从 source_chunks 精准提取对应原句注入折叠原文块（100% 程序回填）。
+   - 覆盖与粒度校验：模块声明的 source_ids 必须全部被引用或列入 dropped_ids；单个 ### 小节无锚点，或相邻锚点间纯正文超过 500 字，返回 errors。
+   - 结构兑现校验：若 manifest 中该模块 visual_targets 非空，正文必须包含合法 Markdown 表格，否则返回 MISSING_VISUAL_STRUCT。
+   - 质量与格式校验：
+     - 首行必须以 ## 开头，禁止出现一级标题 #。
+     - 拦截伴读标签（[现代修正] 等）及外挂评价句式（「现代学者认为」「作者的局限」等）。
+     - 拦截单段超过 250 字的纯正文块、括号二次释义套娃（DOUBLE_GLOSS）、中文引号紧贴 ** 的损坏加粗、标题与正文同行粘连。
+   - 字数与口径统计：统计原文字数与精简字数写入 manifest；当 source_type 为 classical 或精简字数高于原文字数时，前端标注「现代精编（高密度古籍转译）」而非「压缩比」。
+
+3. 全部模块 done 后，阅读器按精简模式渲染：无档位徽标与证据标签，原文折叠块按小节就近挂载、支持单开或一键全开，单文件 HTML 导出与伴读一致。
+
+GET /api/distill-spec 返回机器可读的完整契约。
+</textarea></details>
+<script>
+async function copyText(t){try{await navigator.clipboard.writeText(t);return true}catch(e){const ta=document.createElement('textarea');ta.value=t;document.body.appendChild(ta);ta.select();let ok=false;try{ok=document.execCommand('copy')}catch(_){}ta.remove();return ok}}
+const msg=document.getElementById('msg');
+document.querySelectorAll('button.copy').forEach(b=>b.addEventListener('click',async()=>{const ok=await copyText(document.getElementById(b.dataset.t).value);msg.textContent=ok?'已复制。':'复制失败，请长按文本手动复制。'}));
+document.getElementById('all').addEventListener('click',async()=>{let parts=['# AI 精简导入说明\n\n'+document.getElementById('spec').value];document.querySelectorAll('textarea[id^="p-"]').forEach(ta=>parts.push('\n\n## '+ta.id.slice(2)+'\n\n'+ta.value));const ok=await copyText(parts.join(''));msg.textContent=ok?'已复制全部，可直接粘贴给 agent。':'复制失败，请逐段复制。';});
+</script><details><summary>经验区（2026-12-06 复盘，完整版 distill-lessons-2026-12-06.md）</summary>
+<p>只记流程经验；模型与通道的特异性特点不写通用页面，由执行者自行掌握。</p>
+<h3>流程经验</h3>
+<ul>
+<li>缺陷按文本类型分布，不按模型档次：对话体死在说话人错位/否定反转，格言体死在过度压缩，技术体死在数字误读，叙事体最干净。首稿一次通过率 0%，核查+修复闭环必需。</li>
+<li>本地修复性价比最高，打回重生成每轮新引入 2-8 条；格式问题永远程序化修。</li>
+<li>约 3200 字/段 + 防压平提示词（四层转述、枚举逐项、逐切片自检、篇幅 55%-75%）；切分只治覆盖丢失，合并后整模块复核。</li>
+<li>异常比定义：总模型调用次数 ÷ 已结算模块数，一次处理零异常，二次处理（重写/复检）即异常；上限 1.3：本地修复 &gt; 细切分 &gt; 防压平提示词 &gt; 打回重生成。单段问题 &gt;25、整段编造、说话人系统性错位立即播报。</li>
+<li>每个 ### 小节内必须有锚点；502 先用已导入模块原样重发区分服务/稿件，别改稿迁就 502。</li>
+<li>每个模块注明实际输出的主力模型与平台，质检/修订用了不同模型分别标，导入时经接口 model 字段由 agent 自己写入；客户端确实拿不到模型名时才用通道别名。</li>
+<li>新书默认：按文本类型预判难度选通道、防压平提示词、核查并行+可执行改法、本地修复闭环、双通道防单点。</li>
+</ul>
+
+</details>
+</body></html>

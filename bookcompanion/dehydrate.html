@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AI 脱水（现代技术实务）</title>
+<link rel="stylesheet" href="vendor/pico.classless.min.css">
+<style>
+body{max-width:860px;margin:0 auto;padding:1rem}
+textarea{width:100%;font-size:.82rem}
+button.copy{margin:.4rem 0}
+details{margin:.8rem 0}
+summary{cursor:pointer;font-weight:600}
+#all{width:100%;padding:.7rem;font-size:1rem}
+table{font-size:.9rem}
+</style>
+</head>
+<body>
+<p><a href="./">返回首页</a></p>
+<h1>AI 脱水（现代技术实务）</h1>
+<p>脱水与精简、伴读是三种不同处理：脱水只用于现代技术实务/专栏型书（当前点名：《从零开始学架构》《大型网站技术架构》《系统设计面试的行家指南》），章级切片，压缩比 15%–25%，保留可执行判断、选型条件、代价与硬锚点，删铺陈、重复与案例流水。经典/译介/古籍与现代学术专著走精简，不归脱水。全部信息在这一页，一键复制给任意 agent 即可导入；机器可读版见 api/dehydrate-spec，全库分类见 api/classification。</p>
+<button id="all">一键复制全部（给 agent）</button>
+<p id="msg"></p>
+<h2>章类型路由（取消每章强制决策矩阵）</h2>
+<table>
+<tr><th>章类型 chapter_type</th><th>判据</th><th>结构件</th></tr>
+<tr><td>selection 选型章</td><td>多方案并列、按瓶颈/条件选手段</td><td>决策矩阵（瓶颈/手段/适用条件与规模/主要代价）</td></tr>
+<tr><td>concept 概念章</td><td>概念界定、边界辨析为主</td><td>概念边界对照表（概念/界定/不含什么/易混点）</td></tr>
+<tr><td>process 流程章</td><td>步骤、链路、时序为主</td><td>阶段演进表或编号链（阶段/输入/动作/产出/失败点）</td></tr>
+<tr><td>evolution 演进章</td><td>架构/方案随规模演进</td><td>阶段演进表（阶段/规模信号/改动/代价）</td></tr>
+<tr><td>mixed 混合章</td><td>以上混合</td><td>按节分别用对应结构件，不强凑矩阵</td></tr>
+</table>
+<details open>
+<summary>脱水规格与导入约定（唯一事实源）</summary>
+<button class="copy" data-t="spec">复制规格</button>
+<textarea id="spec" readonly rows="30"># AI 脱水规格 v1（现代技术实务/专栏，章级脱水）
+定位：与精简、伴读并列的第三种处理。只用于现代技术实务/专栏型书（当前点名三本：arch-from-zero 从零开始学架构、large-website-arch 大型网站技术架构、system-design-interview 系统设计面试的行家指南）。译介技术系统专著（数据密集型应用系统设计、编码、网络是怎样连接的、人月神话）与现代中文学术专著（中国法律与中国社会、置身事内类）不归脱水，前者精简、后者按现存精简或伴读。全库分类与依据：GET api/classification（数据文件 classification.json）。
+目标：每章压到原文 15%–25%（非空白字符口径），只留可执行判断：瓶颈或问题、手段、适用条件/规模、代价、失效模式、硬锚点数字。删铺陈、重复论证、案例流水、客套与转述腔。试点：arch 第4章原文 21069 字到 3189 字（15.1%）。
+
+## 一、切片与章类型路由
+- 章级切片：一个模块等于一章（module=章），章是硬边界，不跨章合并；章过长时按二级节拆为同章多个模块，id 连续、标题带章号。
+- 取消每章强制决策矩阵，按章类型路由，chapter_type 写入 manifest modules：
+  selection 选型章（多方案并列、按条件选手段）用决策矩阵，列为瓶颈/手段/适用条件与规模/主要代价；
+  concept 概念章（界定与边界辨析）用概念边界对照表，列为概念/界定/不含什么/易混点；
+  process 流程章（步骤链路时序）用阶段演进表或编号链，列为阶段/输入/动作/产出/失败点；
+  evolution 演进章（随规模演进）用阶段演进表，列为阶段/规模信号/改动/代价；
+  mixed 混合章按节分别用对应结构件，不强凑矩阵。
+- 并列内容用短条目或段首加粗（如对策、方案分类、失效模式逐条列），不写成一整段并列长句。
+- 章末判断顺序至多两行，不复述全章。
+
+## 二、导入约定（与精简版并存，不覆盖）
+- 版本 id 必须含 dehydrate，推荐 v1-dehydrate；version_label 必须含「脱水」，推荐「v1 脱水」。同名版本 409 不覆盖，现有精简版（如 v1-zh）原样保留。
+- manifest book：kind=dehydrate（单独标记，区别于 distill 精简与 companion 伴读），book_profile=modern_nonfiction，lang_profile=modern_zh，strategy=linear，model 填真实主写模型名（禁 agent 泛称）。
+- 模块：part 由服务端写为 dehydrate；每模块必填 chapter_type（selection/concept/process/evolution/mixed），density 固定 compact（可省略，服务端补），hard_anchors 可选字符串数组（须保留的数字/阈值/专名），source_ids 为该章全部原文段 id，dropped_ids 只放整段剔除且带 reason。脱水不要求 blocks。
+- 接口复用精简通道但带 kind 标记：POST api/distill-start 传 kind=dehydrate 与 manifest、source_chunks；POST api/distill-module 传 kind=dehydrate、markdown、model 或 models（models.dehydrate 或 models.distill 为主写、audit 为审校）。相对路径 api/... 须保留页面所在前缀。
+- 正文首行 ## 章标题（不与 module.title 逐字相同，否则 DUPLICATE_MODULE_TITLE 拦截），锚点 [[src:...]] 与 [[ctx:...]] 规则同精简：cited 与 context_ids 互斥且并集等于模块 source_ids；脱水 context 上限放宽到 95%。任何导入须带独立审校凭证（task_id 通过反馈或 review attestation），无凭证 422。
+- 统计口径：阅读页对脱水版显示「原著 X 字到脱水 Y 字（压缩比 Z%，目标 15%–25%）」；未生成完时按已生成章的原文与产出算部分压缩比。distilled_chars 字段沿用存产出字数。
+
+## 三、质检门禁（程序化，导入时服务端执行）
+检查脚本 tools/dehydrate_check.py（可独立运行：dehydrate_check.py 稿.md --source 原文.txt --anchors 锚点1,锚点2），服务端导入脱水模块时同规则拦截：
+- 局部 n-gram 紧邻重复拦截：同一短语被标点隔开紧邻出现两次（如「单机容量足够、单机容量足够」）或四字以上短语无间隔紧邻重复，报错。
+- 元转述词拦截：原文给的、原文指出、作者认为、作者指出、本章指出、书中认为等一律报错，改直接陈述。
+- 强悬空指代零残留：如前所述、见上文、上一章、下一章、前文提到、后文将等报错；段首上述/该方法类弱悬空警告核先行词。
+- 压缩比：目标 15%–25%，超出警告，低于 8% 或高于 35% 报错（按模块原文段字数算；原文不超过 1000 字的短章只警告）。
+- 逐字照抄率：输出被 20 字以上原文连续片段覆盖的占比，超过 5% 警告、超过 15% 报错；硬锚点数字与专名短片段不受影响。
+- 硬锚点保留：manifest hard_anchors 逐个校验在正文出现，缺失报错。
+- 既有门禁继续适用：首行 ##、无一级标题、伴读串台词拦截、表格列数一致、段号连续、审校凭证与内容哈希绑定。脱水豁免：段落 250 字上限改为警告（并列内容仍须短条目化）。
+
+## 四、写作红线
+- 直接陈述机制与判断，不写转述腔，不评作者，不加原文没有的现代框架；限定条件与例外必须保留（适用规模、代价、失效条件与手段同等重要）。
+- 数字、阈值、量级是硬锚点，照原文保留并标口径；不确定数字不编。
+- 表格单元格写条件与规模，不写空话；同一格不重复同一短语。
+</textarea>
+</details>
+<script>
+function copyText(t){if(navigator.clipboard&&navigator.clipboard.writeText){return navigator.clipboard.writeText(t)}var ta=document.createElement('textarea');ta.value=t;document.body.appendChild(ta);ta.select();document.execCommand('copy');ta.remove();return Promise.resolve()}
+document.getElementById('all').addEventListener('click',function(){copyText(document.getElementById('spec').value).then(function(){document.getElementById('msg').textContent='已复制全部规格'})});
+document.querySelectorAll('button.copy').forEach(function(b){b.addEventListener('click',function(){copyText(document.getElementById(b.dataset.t).value).then(function(){document.getElementById('msg').textContent='已复制'})})});
+</script>
+</body>
+</html>

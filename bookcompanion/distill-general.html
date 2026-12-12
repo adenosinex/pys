@@ -1,0 +1,124 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>通用 AI 精简</title><link rel="stylesheet" href="vendor/pico.classless.min.css"><style>body{max-width:860px;margin:0 auto;padding:1rem}textarea{width:100%;font-size:.82rem}button.copy{margin:.4rem 0}details{margin:.8rem 0}summary{cursor:pointer;font-weight:600}#all{width:100%;padding:.7rem;font-size:1rem}</style></head><body>
+<p><a href="./">返回首页</a></p><h1>通用 AI 精简</h1>
+<p>适用长篇古籍、近代巨著与现代专著。原文默认用原版（原著语言）：少一层译者损耗，术语与限定条件准确，模型直接理解后输出中文精简；公版书优先拉英文等原版原文，不死磕旧译本。全部信息都在这一页，一键复制给任意 agent 即可导入。</p>
+<button id="all">一键复制全部（给 agent）</button><p id="msg"></p>
+<details open><summary>通用精简导入规格（唯一事实源：路由、契约、红线、公式与阈值）</summary><button class="copy" data-t="spec">复制规格</button><textarea id="spec" readonly rows="24"># 通用 AI 精简导入规格（v3.3.1，唯一事实源；零后端改动）
+本规格是路由、JSON 契约、全局红线、公式与阈值的唯一事实源；各阶段按顺序执行，数值与公式均以本文件为准。回忆录/叙事史体裁的所有覆写规则统一收敛于末节，不在前文分散复述。
+- 目标：高保真语义压缩 + 结构重组。只传导作者核心信息；不评对错、不加现代理论框架、不替作者圆场。强制要求源文本，无原文不做精简。
+- 整体逻辑：主力模型追求性价比；按模块隔离上下文单次主写与质检，少量大问题重写一次；触达跳过阈值即整书止损。机械格式与规则校验全部下沉本地程序与 Flash，严禁高级模型为修格式整篇重写。
+- 定位（务实折中）：核心章近译去噪（fine）+ 实证章论证压缩（compact）+ 过时章整块剔除（dropped）。以等效中文全译为 100% 基准，全书综合产出目标 30%–45%（几乎无整章剔除约 38%–50%）；成品接近顶尖现代编辑重译并删节过的精编本，不做逐句翻译，不做极度精简大纲。
+
+## 一、双维度路由与密度分轨（开工判定，写入 manifest.book）
+### 1. 体量与结构类型（book_profile）
+- classical_dense：短篇高密度典籍/语录（通常全书 ≤1.5 万字）。自然段切片 100–300 字；01_map 直接读 source_chunks（或按章摘要），不生成 block，blocks 可省略；按议题/章节自然划分模块，单模块无字数下限，不区分 density；100% 段落覆盖，dropped 极严，context_ids 强制为空（0%）；视觉优先 table。通用流一律强制喂原文，无记忆优先分支（记忆优先仅归古文专属页 /distill，与本页平级独立）。
+- treatise：长篇古籍或近代巨著。段落组聚合 block 500–1,200 等效字；强制喂原文；默认 linear，允许章节/块级跳过；启用模块密度分轨（fine/compact）与分层保真；table+chain；manifest.blocks 必填。（回忆录/叙事史体裁复用本档，角色映射与覆写规则见末节。）
+- modern_nonfiction：现代社科/理论专著。论证单元 block 800–2,000 等效字；强制喂原文；默认 linear（thematic 仅笔记/随笔/语录体）；启用模块密度分轨（fine/compact）与分层保真；table+chain 不强制建表；manifest.blocks 必填。
+### 2. 模块密度分轨（写入 modules[].density，仅 treatise/modern_nonfiction 启用）
+- fine（核心精编，目标产出 45%–65%）：适用于核心导论/结论章，或模块内 role=theory 字符占比 ≥40% 的章节。单模块有效原文上限 5,000–8,000 等效中文字；微段落组对齐（1–3 个自然段一锚）；单论述超 800 等效字的非关键铺陈段可入 [[ctx:...]]；context_ids 字符占比 ≤40%；L2 保留 1–2 个完整关键例证（不强压成 1–2 句），保持推演节奏与现代汉语可读性。
+- compact（论证压缩，目标产出 20%–30%）：适用于以 case/mixed 长篇实证或史料沿革为主的章节（theory 占比低于 40%）。事件/过程密集段写为抓主干、略枝节的流畅概述段，保留正常连接词与主谓结构，严禁压缩成事件流水账或速记提纲。单模块有效原文上限 1.5 万–2.5 万等效中文字；论证簇对齐；单论述超 1,500 等效字的非关键支撑段入 [[ctx:...]]；context_ids 字符占比上限 treatise ≤70%、modern_nonfiction ≤80%；L2 每论点最多 1 个锚点案例压成 1–2 句。
+### 3. 切分、字数与术语通用约束
+- 章节优先切分（硬边界）：以 CHAPTER/章标题为硬边界，禁止跨章硬切；长章内部按原著二级小标题切分；章末余段可短于目标字数，不得为凑字数并入下一章。段/模块标题不得预告正文未含内容。
+- 规则冲突裁决与短尾段豁免：语句自然完整 &gt; 压缩比目标。章末余段若有效原文 ≤1,000 等效字，允许产出比自然上浮，不强制压进密度区间，严禁为凑比例抠字压残句子。
+- 段号连续性门禁：数字型 module id 在 manifest 中必须连续；跳号须放 pending 占位模块，导入后续段时后端查到缺号直接拒绝，禁止静默丢段。
+- 全书消歧与术语表（独立文件 glossary.json）：01_map 固化为独立本地文件 glossary.json（不写入 manifest，保持零后端改动），跨段锁定译名与消歧规则；术语广义/狭义区分句、概念平行类比句禁删。
+- 等效字数口径（en_treatise 必填换算）：英文源文本的 block 聚合窗口、单模块输入上限、ctx 触发线及前端压缩比展示，统一按「等效中文字数 = round(英文单词数 × 1.7)」折算；前端明确标出英文词数与等效中文字数，禁止用英文原始字符数直接除中文字数。
+- 原文反查非空：每个被锚 chunk 原文必须非空，后端校验；只剩小标题的折叠块会告警。
+### 4. 语言防偏插件（lang_profile，按语种注入 02/03）
+- classical_zh：防半文言回潮、生僻器物/军语直译现代日常词、单次界定、主语显化。
+- en_treatise（英文原版输入、中文输出）/ translated_zh：
+  1. 作者视角直述：一律以原书直接论述口吻重写（原书用第一人称则保留，或用无主语机制陈述）；严禁出现作者姓名及「他认为/他观察到/作者主张/本书指出」类第三人称二手转述，严禁前后人称分裂。
+  2. 拆长句去译腔：修饰名词的前置定语（「……的」）严禁超过 12 字；英文 that/which 长从句必须拆为先主干、后条件的中文短句。
+  3. 动词替代名词化：禁用「对 X 的行使/服从」「X 的相应改变」「构成了一种 Y」等英文名词化结构，改写为主谓宾动词句。
+  4. 禁半文言挤压与扣字压缩：降字数只能通过删减次要细节、合并同义铺陈、将次要段落打入 [[ctx:...]] 实现；严禁通过删除主语、连词、介词或「的」字压缩单句，严禁滑入半文言电报体（禁用「强则…弱则…」「可为」「不致」「何以」类拼接，禁用单字国名直连日期/动作的速记如「德7月接受……法8月称……」）。宁可整句舍弃一条次要事实，也要把留下的每句话写成完整现代汉语；自然断句，每段只讲透 1 个逻辑推进。
+  5. 主客体归属与转引第一人称隔离：明确区分作者主张与引述/批驳的靶子观点，严禁把靶子写成结论。原文含第三方直接引语（尤其是带 I/we 的自述）时，必须保留引号并显式标出说话人，或改写为第三人称间接引语，严禁剥离引号却保留原第一人称导致视角串线。
+- modern_zh：去学术客套与重复铺陈；区分作者主张与引述观点；直接陈述机制，禁用二手摘要口吻。
+- 兼容映射：source_type 保留为兼容字段，classical_dense → classical，treatise/modern_nonfiction → modern；新导入以 book_profile + lang_profile 为准，source_type 由程序按映射回填。
+
+## 二、分层保真（treatise/modern_nonfiction）
+- L1 核心逻辑层（100% 保真，丢失即大问题）：概念界定、隐含前提、因果推导链、边界条件与作者自承例外。
+- L2 经验举证层（按 density 分轨）：fine 档保留 1–2 个有血肉的完整关键例证与推演过渡（不强压成 1–2 句），仅删或压同质多余的第三/第四个例证；compact 档每论点最多 1 个锚点案例压成 1–2 句（对象 + 触发机制 + 结果），其余同质案例删除或一句话带过，不判条件丢失。
+- L3 时代外壳与学术包装（默认剥离）：序言客套、冗长学派论战（除非定义核心概念）、过时技术/神学背景与脱离当代语境的一线琐碎细节。L3 例外：结构性偏见不得静默洗掉——充当推导前提、暴露旧范式局限或校准作者可靠度的时代偏见，压缩成一两句明确前提交代保留在正文；纯情绪修辞噪音才切。
+
+## 三、硬语法与排版红线
+- 标题与元话语：首行 ## 开头（严格对齐 module.title），无一级标题 #，标题后空行，标题不与正文同行粘连。### 小标题写作规范为 4–12 字具象短语（主谓/动宾/偏正），禁用「保障/达成/判断/东方」类二字抽象词（02.5 程序门禁硬拦 &lt;4 字或 &gt;14 字，留 2 字宽容上限防误杀含长专名小标题）。禁写「本段依次讨论：……」类导语。
+- 锚点与段落：正文段落后单独一行 [[src:ch03-p04, ch03-p05]]，ID 为 source_chunks 自然段 p_id，逗号分隔。每 ### 小节内必须有锚点；相邻锚点间纯正文 ≤600 字；单段 ≤250 字。
+- [[ctx:...]] 输出：按模块 density 执行——fine 档仅将 L3 剥离段、同质多余例证及单论述超 800 等效字的非关键铺陈段归入；compact 档将按 L2 压简/L3 剥离的段落及单论述超 1,500 等效字的非关键支撑段归入。02 在 Markdown 末尾单独一行 [[ctx:ch03-p06, ch03-p07]] 列出（无则省略）；导入脚本解析剥离该行填入请求体 context_ids，禁止用 source_ids - cited 自动推算冒充。03 须核查 context_ids 确属合规压缩而非漏读。
+- 表达禁区：DOUBLE_GLOSS 禁止（已意译/界定后不得再用括号二次释义套娃，术语只界定一次）；加粗 ** 不得紧贴任何中文引号（「」『』“”‘’ 均禁，含 **「 与 」**）；禁止伴读串台词与外部评价语（如档位标签、红队视角类表述）；中立转译。
+- visual_targets：[{&quot;title&quot;:&quot;...&quot;,&quot;type&quot;:&quot;table|chain&quot;}]。按数量校验：合法 Markdown 表格数 ≥ table 声明数；chain 结构数 ≥ chain 声明数（chain 指一组 ≥3 项连续编号列表 1. 2. 3. 或一条 ≥2 跳因果箭头链 A → B → C，单个箭头不算）。
+
+## 四、manifest 与 glossary.json 契约
+### 1. manifest 示例（schema_version: 2，零后端改动）
+{&quot;schema_version&quot;:2,&quot;book&quot;:{&quot;id&quot;:&quot;example-book&quot;,&quot;title&quot;:&quot;书名&quot;,&quot;author&quot;:&quot;作者&quot;,&quot;era&quot;:&quot;&quot;,&quot;strategy&quot;:&quot;linear&quot;,&quot;book_profile&quot;:&quot;modern_nonfiction&quot;,&quot;lang_profile&quot;:&quot;translated_zh&quot;,&quot;source_type&quot;:&quot;modern&quot;,&quot;version_label&quot;:&quot;v1&quot;,&quot;model&quot;:&quot;主力模型名&quot;},&quot;original_toc&quot;:[{&quot;id&quot;:&quot;ch01&quot;,&quot;label&quot;:&quot;第一章&quot;}],&quot;book_dropped_ids&quot;:[{&quot;range&quot;:&quot;ch09-p01..ch09-p02&quot;,&quot;chunk_ids&quot;:[&quot;ch09-p01&quot;,&quot;ch09-p02&quot;],&quot;code&quot;:&quot;ERA_DIGRESSION&quot;,&quot;reason&quot;:&quot;整卷过时考据，跨模块剔除&quot;}],&quot;blocks&quot;:[{&quot;block_id&quot;:&quot;ch01-b01&quot;,&quot;chunk_ids&quot;:[&quot;ch01-p01&quot;,&quot;ch01-p02&quot;],&quot;role&quot;:&quot;theory&quot;,&quot;confidence&quot;:&quot;high&quot;}],&quot;modules&quot;:[{&quot;id&quot;:&quot;01-core&quot;,&quot;file&quot;:&quot;01-core.md&quot;,&quot;title&quot;:&quot;第一章：核心机制&quot;,&quot;density&quot;:&quot;fine&quot;,&quot;source_chapters&quot;:[&quot;ch01&quot;],&quot;source_ids&quot;:[&quot;ch01-p01&quot;,&quot;ch01-p02&quot;],&quot;dropped_ids&quot;:[{&quot;chunk_ids&quot;:[&quot;ch01-p09&quot;],&quot;code&quot;:&quot;RHETORICAL_FILLER&quot;,&quot;reason&quot;:&quot;铺陈客套&quot;}],&quot;visual_targets&quot;:[{&quot;title&quot;:&quot;变量对照&quot;,&quot;type&quot;:&quot;table&quot;},{&quot;title&quot;:&quot;推导链&quot;,&quot;type&quot;:&quot;chain&quot;}]}]}
+- 版本与字段：顶层 schema_version: 2。treatise/modern_nonfiction 每个模块必填 density（fine|compact），classical_dense 省略。
+- ID 归属互斥与全覆盖：source_ids、模块 dropped_ids、book_dropped_ids 三者互斥，且并集等于全部 source_chunks；后端在建骨架时逐 ID 校验。book_dropped_ids 用于跨模块/整章/附录/章末脚注剔除，range 供人读，程序须展开为 chunk_ids 后提交；modules[].dropped_ids 只放模块内零散剔除。剔除码枚举：LITERATURE_REVIEW / REDUNDANT_CASE / ERA_DIGRESSION / RHETORICAL_FILLER。treatise/modern_nonfiction 按整块剔除，不拆碎 block 剔除单段。
+- blocks 契约：treatise/modern_nonfiction 顶层必填，仅提交已分配进模块的保留 block（整块剔除的 block 不入 blocks）；单 block 不得跨模块拆分（其 chunk_ids 必须全部落在同一模块 source_ids 内）；各块 chunk_ids 互斥且并集等于全部模块 source_ids 并集；每个 role=theory 块至少 1 个 p_id 被正文 [[src:...]] 锚定。classical_dense 省略 blocks。
+### 2. glossary.json 独立文件契约（本地编排产物，不提交后端）
+[{&quot;canonical&quot;:&quot;塞克特&quot;,&quot;en&quot;:&quot;Hans von Seeckt&quot;,&quot;ban&quot;:[&quot;泽克特&quot;],&quot;mode&quot;:&quot;exact_replace&quot;,&quot;note&quot;:&quot;全书统一译名&quot;},{&quot;canonical&quot;:&quot;奥斯汀·张伯伦&quot;,&quot;en&quot;:&quot;Austen Chamberlain&quot;,&quot;ban&quot;:[&quot;张伯伦&quot;],&quot;mode&quot;:&quot;whitelist_check&quot;,&quot;note&quot;:&quot;同姓易混，须带名；校验时先剥离合法全名再查 ban&quot;}]
+- mode=&quot;exact_replace&quot;：无歧义纯别名，可由 02.5 程序原地替换为 canonical。
+- mode=&quot;whitelist_check&quot;：同姓简称或上下文敏感称谓，02.5 必须先剔除所有合法 canonical 全名白名单，再扫描剩余正文是否命中 ban，防误杀合法全名。
+
+## 五、执行流程（00–05，唯一阶段定义）
+上下文注入铁律：编排层须按阶段裁剪本规格并单模块无状态调用（严禁多段共用长会话）。02_distill 仅注入当前模块对应的规则切片（≤1,000 字）+ 体裁适配节（按需）+ 命中本模块的 glossary.json 子集 + 原文切片；03_audit_fidelity 仅注入纯语义审稿规则切片（≤700 字）+ 原文 + 稿件 + glossary.json 子集。严禁将整份控制面总规格直接灌入 02/03。
+00_ingest（纯程序 + Flash · 落盘复用）：输入原文全文 + 开工双维度判定结果。提取章号/章名硬边界，按自然段切出 source_chunks [{id, chapter, text}]。章末脚注硬剥离：程序识别章末集中编号注释、尾注及参考附注块，统一标记待剔除并直接归入 book_dropped_ids（剔除码复用 RHETORICAL_FILLER 或 ERA_DIGRESSION），严禁混作正文喂给 02。treatise/modern_nonfiction 按等效字数窗口聚合 block_id，调用 Flash 输出 {block_id, chunk_ids, chars, role, confidence, summary, key_claims, entities}（en_treatise 下 chars 记等效中文字数；entities 为核心人物/专名数组；role 枚举 theory|case|mixed|lit_review|digression；confidence 枚举 high|low；summary ≤40 字）。Flash 兜底覆写：仅对可丢弃类 role=case|lit_review|digression 或非法枚举值生效——当 key_claims 非空、confidence=low 或无法判定时，强制覆写为 role=mixed；role=theory 与 role=mixed 原样保留。classical_dense 不生成 block。输出 source_chunks、footnote_dropped_ids、block 元数据目录（落盘复用）。
+01_map 与建骨架（控制面执行）：输入 block 元数据目录或 source_chunks/按章摘要 + footnote_dropped_ids + 全书元信息。沿用开工双维度写入 manifest.book（发现路由误判则回退重跑 00_ingest）；按模块 theory 占比与章节定位判定 modules[].density 并按等效字数上限切分模块；新章第一个模块的 modules[].title 直接锁死为「第X章：章名」。整块分配保留 block 或安排剔除（book_dropped_ids 纳入跨模块剔除、书末附录及章末脚注；严禁整块剔除 theory/mixed），程序展开区间与 block 为 p_id。汇总各 block 的 entities 高频项与同姓实体（仅读元数据目录，不从摘要猜实体），一次性去重定译名并落盘独立文件 glossary.json。建骨架：调用 POST /api/distill-start {book_id, version_id, label, model, manifest, source_chunks}（同名 version 返回 409 永不覆盖）。输出 manifest.json、glossary.json、后端骨架创建回执。
+02_distill 主写（单模块独立无状态上下文）：输入精简写作规则切片（≤1,000 字）+ 模块规划 + 命中本模块的 glossary.json 子集 + 原文切片（treatise/modern_nonfiction 按 block 分组标注切片头 [block:ch01-b01 role=theory] 且段落带 p_id；classical_dense 省略切片头）。强制喂原文，按 density、分层保真、lang_profile、硬语法及「语句自然完整 &gt; 压缩比」「转引第一人称隔离」主写；theory 块必须留正文锚点；按 visual_targets 原地生成 table/chain；在文末按规则附 [[ctx:...]] 行（无则省略）。同步落盘实际执行模型名、token 统计与耗时。输出模块 Markdown 草稿 + 运行元数据日志。
+02.5 check_draft（纯 Python 确定性门禁 · 零 Token · 不扣主力重试预算）：输入 02 草稿 + 模块规划 + glossary.json + 本模块 source_chunks 字符数。一级程序原地无损自愈：首行 ## 与 module.title 失配强制按 module.title 覆写；剔除「本段依次讨论：……」类元话语行；补齐标题后空行、拆分标题正文粘连、修复加粗 ** 紧贴中文引号；执行 glossary.json 中 mode=&quot;exact_replace&quot; 的无歧义错译替换。二级 Flash 局部定向修复（单模块限 1 次，不扣主力重试预算，只传问题段落，禁整模块重写）：任意 ### 小标题 &lt;4 字或 &gt;14 字；剥离表格、标题、锚点与引号专名后仍存在连续超 35–40 字无逗号/分号/顿号的电报体长句（阈值由存量流畅段校准，防误杀）；出现连续两组以上「中文实体 + 裸数字」无标点/量词粘连（如 保守党413自由党40，排除年份、百分比与正常数量词）；剥离 glossary.json 中 mode=&quot;whitelist_check&quot; 合法全名后剩余正文仍命中 ban 简称。三级硬阻断回流（扣主力重试预算）：锚点缺失、相邻锚点间纯正文 &gt;600 字、theory 块未锚定、(锚点 ∪ ctx) != source_ids 或交集非空、[[ctx:...]] 占比超限、或二级 Flash 修复后仍触发门禁 → 回流 02 重写；若上述全过、仅 visual_targets 数量不足 → 直接转 04_visual 补齐结构。输出通过确定性门禁的纯净 Markdown 稿。
+03_audit_fidelity 终审（独立无状态上下文 · 仅审 6 类纯语义）：输入精简语义审稿规则切片（≤700 字）+ 模块规划 + 原文切片 + 通过 02.5 的稿件（含 [[ctx:...]] 行）+ 本模块 glossary.json 子集。逐段对照原文核查 6 类纯语义问题，以及 context_ids 是否属合规压缩而非漏读、fine 档产出低于有效原文 35% 时是否抽干推演过渡或误删关键例证。机械格式/锚点/视觉数量已由 02.5 兜底，本阶段不再重复审查。输出 JSON：{&quot;pass&quot;:false,&quot;issues&quot;:[{&quot;severity&quot;:&quot;big|small&quot;,&quot;type&quot;:&quot;CONDITION_LOSS|DRIFT|ATTRIBUTION|NUMBER|ADDITION|STYLE_VOICE&quot;,&quot;source_ids&quot;:[&quot;ch01-p01&quot;],&quot;detail&quot;:&quot;具体偏差说明&quot;,&quot;fix_instruction&quot;:&quot;可执行改法&quot;}]}。big 判据：L1 丢失（CONDITION_LOSS）、因果漂移/否定反转（DRIFT）、靶子误归属/主语张冠李戴/转引第一人称串线（ATTRIBUTION）、日期/官职/数字误读或对照漏写（NUMBER）、无中生有或强加现代框架（ADDITION）、严重第三人称书评腔/大面积译腔/电报体速记/夹生半文言/抠字压缩/主宾残缺（STYLE_VOICE，不受 fine/compact 档位与压缩比阈值限制）。仅含 small 问题：本地精确微调，不触发 02 重写、不扣主力重试预算。含 big 问题：回流 02 重写至多 1 轮（扣 1 次预算）。回流指令严禁出现「压短到 N 字以内」类盲目压缩要求，必须写明具体修复的语义错误或指定移入 [[ctx:...]] 的次要段落。仅当内容语义全过、唯独视觉结构严重不合格时转 04_visual；内容与视觉同时不合格时合并交 02 一次重写。
+04_visual（例外触发 · 常规并入 02）：仅针对不合格表格/因果链做局部重排，不整篇重写，不改动已核实正文语义、锚点及末尾 [[ctx:...]] 行；不为凑门禁硬造表格。重排后须经 02.5 复检。
+05_import（入库与本地强校验）：剥离末尾 [[ctx:...]] 行填入 context_ids。从 02/03 运行日志自动组装 models: {&quot;distill&quot;:&quot;...&quot;,&quot;audit&quot;:&quot;...&quot;,&quot;fix&quot;:null}，model 仅向后兼容冗余（冲突以 models.distill 为准）。本地脚本硬拦截 agent 等泛称占位，未填真实模型名直接拒绝入库。调用 POST /api/distill-module {book_id, version_id, module_id, markdown, context_ids, models, model}；后端校验覆盖 (锚点 ∪ context_ids) == source_ids、互斥 锚点 ∩ context_ids == ∅、context_ids 占比上限（classical_dense 0% / fine ≤40% / compact treatise ≤70%、modern_nonfiction ≤80%）、theory 块必锚及视觉数量。遇门禁拒绝按错误信息修稿或修程序，不改稿迁就服务故障。机器规格：GET /api/distill-spec。输出入库结果、本模块真实模型/等效字数/压缩比/02.5 拦截与重试记录。
+审校凭证（2026-12-09 用户裁定）：任何导入必须先过独立审校，批量直导/生成即导入废止。POST /api/distill-module 须带 task_id（其最新轮次 feedback 为独立通过 verdict，api-batch 生成并导入类 feedback 不算审校）或 review{verdict:pass,reviewer,note} attestation；无凭证服务端 422 review_required 拒绝。check_draft 硬拦截（STYLE_BLOCKED）同样不得导入。
+
+- Flash 定位：Flash 是合格优秀内容的补充，只处理格式问题（标题、引号、锚点、局部定向修复），不是内容深度介入的工具；前提是主写内容本身优秀。产出明显偏长说明主写质量很可能有问题，不得靠 Flash 压缩兜底放行，应回流主写重做。
+
+## 六、成本与止损
+- 全书重试预算：max(2, floor(模块总数 × 0.3)) 次异常重试；1 轮「02 重写 + 03 复检」或「04 局部重排 + 03 复检」均记 1 次，单模块上限 1 次；单模块重试 1 次仍未过审或全书预算耗尽，该模块直接 blocked（持久化计数，重启不重置）。02.5 一二级修复与 03 仅含 small 的本地微调均不扣主力重试预算。
+- 整书跳过：累计 blocked 达 max(3, ceil(模块数 × 0.25))，或连续 3 个模块 blocked，整书跳过并报告，剩余不处理。
+- 运维纪律：重试前先判根因；门禁误杀修程序；Flash 修复优先读环境变量 FLASH_RELAY_URL/FLASH_RELAY_TOKEN，缺失再向用户索取；鉴权/配额故障即停队列；草稿与 block 元数据落盘复用，已 blocked 重启跳过。
+
+## 七、回忆录/叙事史适配规则（试点，v3.3.1+memoir；零后端改动）
+本节集中定义回忆录与叙事史体裁对前文的全部覆写条款，普通理论专著不启用。后续《格兰特回忆录》《伯罗本尼撒战争史》直接复用本节。
+- 路由与后端兼容：book_profile 复用 treatise（500–1,200 等效字切块、fine ctx ≤40% / compact ctx ≤70%）；lang_profile 试点期仍填 en_treatise（后端仅据此触发词数×1.7 折算，试点期禁填 en_memoir，en_memoir 留待 v3.4 同步改后端枚举与折算分支）。
+- role 五枚举语义映射（复用后端校验枚举）：theory：重大局势转折、核心决策/博弈现场、作者明确提出的战略判断与教训（禁删且触发必锚）。mixed：常规叙事推进夹杂战略分析、关键评述或重要电报/指令。case：常规战况推移、局部战术细节、礼节性外交往来与背景铺垫（仅纯流水账可用 REDUNDANT_CASE 剔除，主线战役/外交节点严禁标为可丢弃 case）。lit_review：正文大段逐字嵌入的备忘录、电报、议会演说、往来信函原文（含核心决策数据者 Flash 兜底自动提级为 mixed；01_map 人工复核含决策数据的 lit_review 块须改标 mixed 后再分配，禁直接按 LITERATURE_REVIEW 剔除）。digression：书末技术附录、纯仪仗/无关人事流水账（01_map 整块归入 book_dropped_ids，码 ERA_DIGRESSION 或 RHETORICAL_FILLER）。
+- density 判定覆写：重大战略转折、危机决策与核心战局章直接定 fine，不受 theory ≥40% 门槛限制；过渡叙事/常规军务章定 compact。（试点期 gtask 段 density 仍按既有轮换生成，01_map 建骨架时按本条复核调整。）
+- 分层保真覆写：L1（100% 保真）：关键时间节点与局势转折、决策者当时掌握的信息视野与误判依据、各方博弈立场与核心兵力/军费对比、核心决策动作与直接后果、作者战略反思。L2：现场交锋过程与一手文献层。fine 档保留完整博弈过程、关键人物交锋细节及极少数标志性原句；嵌入式电报/备忘录/内阁纪要/演说原文不做逐字全译，统一折叠为「时间 + 发收方 + 核心诉求/关键兵力或资源数据」，剥离外交与公文套话。compact 档常规推演与次要公文压成 1–2 句结果交代，冗长原文入 [[ctx:...]]。L3：礼节性外交辞令、重复编成表、常规人事/军务流水账、纯礼仪性人物介绍及书末独立 Appendices。
+- 当事人口径与事实锚点强校验：保留第一人称立场（按 L3 例外处理）：严禁将第一人称（「我」）平滑为第三人称客观史官腔；作者的自我辩护、事后复盘与主观偏见属于校准其立场与可靠度的有效信号，必须保留，03_audit 不得误判为 ADDITION。事实锚点强校验：03_audit 的 NUMBER 与 ATTRIBUTION 重点核查日期、官职（同一人物在不同年份的职务变化）、兵力/舰船/军费数字及电报收发双方，严禁张冠李戴；数字对照漏写按 NUMBER 大问题处理。
+- 附录、视觉与消歧细则：先切附录：01_map 建骨架前先把书末 Appendices 整块归入 book_dropped_ids（丘吉尔卷一当前清洗原文止于 Book Two 第 17 章，已不含附录；本条为全书通则）。visual_targets 用法：table 放各方兵力/军费对比、英法德立场对照、关键内阁人物表；chain 放危机升级链（如莱茵兰 → 奥地利 → 苏台德 → 慕尼黑）。人物消歧与新章标识：glossary.json 聚焦 10–30 项高频/易混专名；同姓易混人物用 whitelist_check 强制全名（如「奥斯汀·张伯伦」，禁孤立「张伯伦」），易串戏称谓用 exact_replace 锁定译名（如 Kaiser 译「德皇」禁「凯撒」，Seeckt 统一「塞克特」禁「泽克特」），职务随年份变更者标注年份。新章首段章号锁死在 modules[].title（如「第二章：和平的顶点」），由 02.5 机械对齐首行 ##。
+- 试点观察点（丘吉尔卷一 Book I 前 3–4 章）：① 03_audit 是否误把删掉的外交礼节判成 CONDITION_LOSS；② fine 档实际产出比是否落在 45%–55% 区间（低于 35% 触发推演过渡/关键例证漏删复查）。试点结论出来后再决定 en_memoir 是否合入 v3.4。
+</textarea></details>
+<details><summary>00_ingest · 两级切片与 block 聚合</summary><button class="copy" data-t="g-00_ingest">复制此 Prompt</button><textarea id="g-00_ingest" readonly rows="8"># 00_ingest（程序执行；路由、契约、阈值与公式见总规格，本段只写输入/动作/输出）
+输入：原文全文 + 双维度路由判定结果（开工判定，00_ingest 之前确定）。
+动作：按总规格切片与等效字数窗口聚合；treatise/modern 调 flash 生成 block 结构化元数据并执行总规格的 Flash 兜底覆写；classical_dense 只切自然段。
+输出：source_chunks；treatise/modern 另输出 block 元数据目录。落盘复用，重启不重跑已完成部分。</textarea></details>
+<details><summary>01_map · 结构诊断与重组规划</summary><button class="copy" data-t="g-01_map">复制此 Prompt</button><textarea id="g-01_map" readonly rows="8"># 01_map（数值、剔除码与红线见总规格）
+输入：block 元数据目录（treatise/modern）或 source_chunks/按章摘要（classical_dense）+ 全书元信息。
+动作：沿用开工判定的双维度写入 manifest.book（若发现路由误判则回退重跑 00_ingest）；按总规格为 treatise/modern 每个模块判定 density（fine/compact）并对应控制单模块等效字数上限；划分模块、声明 visual_targets、安排剔除归属（模块内与跨模块分开）；程序展开区间与 block 为 p_id。
+输出：manifest JSON（格式见总规格示例，含 schema_version 与保留 blocks；剔除 block 不入 blocks，treatise/modern 整块分配或剔除）。</textarea></details>
+<details><summary>02_distill · 精简主写</summary><button class="copy" data-t="g-02_distill">复制此 Prompt</button><textarea id="g-02_distill" readonly rows="8"># 02_distill 主写（逐模块独立上下文；保真分层、密度分轨、硬语法、ctx 规则与上限见总规格）
+输入：模块规划（source_ids、visual_targets；treatise/modern 另含 density 与本模块 blocks 元数据，classical_dense 省略）+ 原文切片（treatise/modern 按 block 分组标注切片头 [block:ch01-b01 role=theory] 且段落带 p_id；classical_dense 直接带 p_id）+ lang_profile 防偏插件。
+动作：按总规格 density 分轨与分层保真主写，原地成 table/chain；theory 块留正文锚点；按 lang_profile 消除译腔与二手转述腔，中立转译。
+输出：模块 Markdown，末尾按总规格 ctx 规则附 [[ctx:...]] 行（无则省略）。</textarea></details>
+<details><summary>03_audit · 分层保真质检</summary><button class="copy" data-t="g-03_audit">复制此 Prompt</button><textarea id="g-03_audit" readonly rows="8"># 03_audit_fidelity 终审（独立上下文，不沿用 02 会话结论；判定标准与预算见总规格）
+输入：模块规划（source_ids、visual_targets；treatise/modern 另含 density 与本模块 blocks 元数据，classical_dense 省略）+ 带 p_id 标记的原文切片 + 02 稿（含 [[ctx:...]] 行）+ book_profile/lang_profile。
+动作：逐段对照原文核查保真、归属、锚点、视觉数量、context 占比与 theory 必锚、ctx 是否漏读；核查 STYLE_VOICE（是否说人话、有无二手转述腔）及 fine 档是否过度压扁；按总规格路由决定本地修复、02 重写、04 重排或 FORMAT 修复。
+输出：总规格定义的 audit JSON。</textarea></details>
+<details><summary>04_visual · 结构视觉（并入 02）</summary><button class="copy" data-t="g-04_visual">复制此 Prompt</button><textarea id="g-04_visual" readonly rows="8"># 04_visual（常规并入 02；触发条件与预算见总规格）
+输入：03 判定结论 + 02 稿 + visual_targets。
+动作：仅在总规格允许的情形下局部重排不合格结构，不整篇重写，不改动已核实正文语义、锚点及末尾 [[ctx:...]] 行；不为满足门禁硬造表格。
+输出：重排后的模块 Markdown。</textarea></details>
+<details><summary>05_import · 导入流程与门禁</summary><button class="copy" data-t="g-05_import">复制此 Prompt</button><textarea id="g-05_import" readonly rows="8"># 05_import（接口字段、覆盖公式与门禁见总规格）
+输入：manifest + source_chunks（建骨架）；模块 Markdown 与 [[ctx:...]] 行（入库）。
+动作：先建骨架再逐模块入库；导入脚本剥离 [[ctx:...]] 填 context_ids，models 分角色标注真实模型名（禁止泛称占位）；遇门禁拒绝按错误信息修稿或修程序，不改稿迁就服务故障。
+输出：入库结果与进度；机器规格 GET /api/distill-spec。</textarea></details>
+<details><summary>经验区</summary>
+<p>只记流程经验；模型与通道的特异性特点不写通用页面，由执行者自行掌握。</p>
+<ul>
+<li>缺陷按文本类型分布，不按模型档次；首稿一次通过率低，核查+修复闭环必需。</li>
+<li>本地修复性价比最高，打回重生成会新引入问题；格式问题永远程序化修。</li>
+<li>切分只治覆盖丢失，不治语义漂移，合并后整模块复核。</li>
+<li>重试用全书预算池管理，单模块至多重写一轮；触达跳过阈值整书止损。</li>
+<li>每个模块经 models 分角色字段注明实际执行模型。</li>
+</ul></details>
+<script>
+document.querySelectorAll("button.copy").forEach(function(b){b.onclick=function(){var t=document.getElementById(b.dataset.t);navigator.clipboard.writeText(t.value);document.getElementById("msg").textContent="已复制";};});
+document.getElementById("all").onclick=function(){var parts=[document.getElementById("spec").value];document.querySelectorAll('textarea[id^="g-"]').forEach(function(t){parts.push(t.value);});navigator.clipboard.writeText(parts.join("\n\n"));document.getElementById("msg").textContent="已复制全部";};
+</script></body></html>

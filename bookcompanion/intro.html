@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>书籍简介（分析型导读）规格</title><link rel="stylesheet" href="./vendor/pico.classless.min.css">
+<style>body{font-family:system-ui,sans-serif}main{max-width:780px;margin:auto;padding:1.2rem 1rem 3rem}pre{white-space:pre-wrap;word-break:break-word}button{min-height:44px}</style></head>
+<body><main><h1>书籍简介（分析型导读）</h1>
+<p>一页齐全：规格与完整 Prompt 如下，顶部按钮一键复制全部。机器可读规格：api/intro-spec；缺口清单：api/intro-list。</p>
+<button type="button" id="copyBtn">一键复制全部规格与 Prompt</button>
+<pre id="specText">书籍简介规格 v2：分析型导读（验收与展示解耦，双字段同出）
+定位：不是商业营销简介。合格标准：读完能在两三分钟内决定值不值得读、用什么姿态读、提防作者在哪个环节带偏。总长300-600字（服务端校验280-750字）。
+核心原则：六个分析维度只用于约束信息覆盖与质检，绝不暴露为阅读结构。一次输出两个字段：audit 按六维拆解、仅校验留底、前端不渲染；intro 是完全消化上述信息后的3段自然文本，前端只渲染 intro 与 meta 标签行。
+intro 三段分工（每段完整主语、连贯陈述，不得依赖标题补主语）：
+第1段 定位+命题+作者语境：书是什么、解决什么具体问题、作者的关键结论或机制，自然带出作者身份与当时的论敌。
+第2段 体裁+读感+推进逻辑：文本形态（体系专著/论战小册子/田野实录/论文拼盘等）、论证如何展开、读起来哪里吃力；不罗列章节目录。
+第3段 洞察+警示：这本书提供的分析工具或戳破的幻觉是什么，同时阅读时要防哪几处材料或逻辑漏洞（材料口径问题与推演问题分开写清，但用自然语言，不贴标签）。
+元词禁表（intro 正文禁止出现，命中即422）：一句话定位、核心问题、中心论断、实践身份、成书语境、写作语境、论证骨架、论证布局、锋利处、薄弱处、历史材料局限、逻辑硬伤、作者坐标、风格体感、阅读门槛。框架术语只能留在 audit，不得渗入正文写成答题腔。
+audit 六维（键齐全，值可空；positioning 与 thesis 必须非空）：
+positioning 主题+领域+文本形态；thesis 核心命题与关键结论/机制；author_context 影响本书立场的真实处境（下场做过事还是书斋推演、生计依附于谁、成书危机与论敌——只写对解释本书有用的，财富只是位置与利害的代理变量）；style_layout 体裁、修辞防卫与推进逻辑；strengths_weaknesses 独创工具 vs 材料局限与逻辑立场问题；reading_threshold 前置知识与对照坐标。
+子项留空原则：验收按上位目标查——作者维度查是否交代了影响立场的真实处境，不机械检查是否提及财富。某维度对当前书解释力弱时允许省略，禁止为填格编造弱因果，不得把制度或职业背书硬凑成个人财富解释。不确定的信息宁可留空，不虚构。
+meta 剥离正文：meta{threshold, contrasts[]}，前端渲染为正文底部一行浅色标签。threshold 写前置知识；contrasts 必须具体书名或流派，禁止后世研究、同类著作等空泛占位，无把握宁可空数组。
+空词黑名单（正文禁止）：伟大的著作、发人深省、不朽经典、必读经典、震撼人心、引人入胜、不可错过、大师之作、经典之作、开山之作。
+小说/纯文学变体（kind=fiction）：audit 键复用，thesis 记叙事视角与核心冲突母题，strengths_weaknesses 记人物塑造机制与审美长短板，author_context 记阶层体验与情感执念；intro 同样揉成3段自然文本、同样禁用元词，meta 同样剥离。
+目录挂载(生成输入必备)：生成前必须取 GET api/intro-spec?book=&lt;id&gt; 返回的 toc(一级章标题)；第2段体量与推进顺序只能依据 toc，禁止凭书名与名声脑补结构，toc_missing 时不得断言全书布局与篇幅。模板句式禁列(命中422)：反直觉难题、最硬工具、他给出的答案是、读起来不费力费力的是、照搬…会误事/容易…。
+批量流程：GET api/intro-list 找缺口 -&gt; GET api/intro-spec?book=&lt;id&gt; 拉规格与该书一级目录(toc字段) -&gt; 逐本双字段生成 -&gt; 独立审校（命题是否真实、作者处境是否虚构或牵强归因、正文有无元词与答题腔、对照是否具体）-&gt; POST api/intro 导入（先审校后导入，无审校凭证422）。
+提交格式：POST api/intro JSON {book_id, kind:nonfiction|fiction, model:真实模型名(禁agent), reviewer, audit:{positioning,thesis,author_context,style_layout,strengths_weaknesses,reading_threshold}, intro:[段1,段2,段3], meta:{threshold,contrasts:[]}, review:{verdict:pass,reviewer,note}}。旧版 sections 格式已废止，投稿会被拒绝并提示新格式。相对路径 api/... 须保留页面所在前缀，不要拼成根路径 /api/...。
+
+可复用生成 Prompt 模板（生成任何一本书时套用，替换占位符）：
+你为《{书名}》（作者：{作者}，出版年：{出版年}，类型：{nonfiction或fiction}，领域：{领域}）写一份分析型导读。只输出一个 JSON 对象，不要解释：{audit:{positioning,thesis,author_context,style_layout,strengths_weaknesses,reading_threshold}, intro:[段1,段2,段3], meta:{threshold,contrasts:[]}}。audit 六维只作覆盖校验与留底，键齐全、值可空（positioning 与 thesis 必填）；intro 是消化 audit 后的 3 段自然文本，总长 300-600 字；meta 的门槛与对照剥离正文，对照只写具体书名或流派，无把握留空数组。
+写法要求：段1 首句完整主语，年份+书名+定位一气呵成，再用一个具体现象切入，点名作者当时反驳的论敌或主流共识，自然带出作者的真实制度或职业处境——写清他靠什么位置与背书能说这番话，不硬凑财富因果；段2 写清文本形态与阅读阻力，推进逻辑用动词链陈述（先排除什么、再搭建什么、最终落脚何处），不罗列目录；段3 先说这本书的工具或戳破的幻觉，再写具体警示——材料问题与逻辑风险都要落到可指认的具体毛病，不写空泛套话。
+生成前自检清单（逐项过，不过先改再输出）：1 intro 正文元词零命中（禁词表见上）；2 每段主语完整、首句不依赖标题；3 子项无解释力则留空，不编因果、不虚构作者生计与依附；4 对照具体到书名或流派，无把握留空；5 intro 总字数 300-600；6 空词禁用（伟大的著作、发人深省等）；7 警示落到具体材料问题与具体逻辑风险，无空泛占位。
+</pre>
+<script>document.getElementById('copyBtn').addEventListener('click',async()=>{const t=document.getElementById('specText').textContent;try{await navigator.clipboard.writeText(t);document.getElementById('copyBtn').textContent='已复制'}catch(e){const r=document.createRange();r.selectNodeContents(document.getElementById('specText'));const s=getSelection();s.removeAllRanges();s.addRange(r);document.execCommand('copy');document.getElementById('copyBtn').textContent='已复制'}});</script>
+</main></body></html>
