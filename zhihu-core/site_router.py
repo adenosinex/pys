@@ -13,10 +13,12 @@ if __package__:
     from .extractor import ZhihuError, target_url
     from .parser import Doc
     from .site_settings import matches_host, clean_url
+    from .wechat import WECHAT_HOSTS, extract_wechat
 else:
     from extractor import ZhihuError, target_url
     from parser import Doc
     from site_settings import matches_host, clean_url
+    from wechat import WECHAT_HOSTS, extract_wechat
 
 MAX_PROXY_BYTES = 2 * 1024 * 1024
 LAN_NETWORKS = tuple(ipaddress.ip_network(item) for item in ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', 'fc00::/7'))
@@ -161,5 +163,10 @@ class SiteRouter:
                 return proxy_extract(rule, url)
         if host in {'youtube.com', 'www.youtube.com', 'm.youtube.com', 'youtu.be', 'www.youtu.be', 'music.youtube.com'}:
             raise ZhihuError('请在“链接与分流设置”中添加 YouTube 对应的局域网 IP 和端口，并启用规则。', 'route_not_configured', 503)
+        if host in WECHAT_HOSTS:
+            # WeChat Official Account articles: the body is embedded in
+            # the static HTML (content_noencode), so the built-in fetcher
+            # works with a desktop UA -- no cookie, no headless browser.
+            return extract_wechat(url, keep_images=keep_images)
         target_url(url)
         return native(url, keep_images=keep_images)

@@ -318,7 +318,18 @@ window.siteSettingsUI = (() => {
       const doc = {url, kind: 'proxy', title: String(metadata.title || rule.name || parsed.hostname),
         author: String(metadata.author || ''), published: '', source: rule.name, text, markdown: text,
         extra: {routing_rule: rule.id}};
-      return {ok: true, ...doc, format, content: format === 'json' ? JSON.stringify(doc, null, 2) : text};
+      // text/markdown 默认带元信息头（标题、来源、原文链接），与文章
+      // 路径一致；以前只有 JSON 在字段里带元数据，纯文本是裸正文。
+      let content = text;
+      if (format !== 'json') {
+        const head = format === 'markdown'
+          ? '# ' + doc.title + '\n\n> **来源**：' + doc.source + '\n> **原文链接**：' + url + '\n\n---\n\n'
+          : '标题：' + doc.title + '\n来源：' + doc.source + '\n原文链接：' + url + '\n\n';
+        content = head + text;
+      } else {
+        content = JSON.stringify(doc, null, 2);
+      }
+      return {ok: true, ...doc, format, content};
     } catch (error) {
       if (timedOut) throw new Error('局域网节点处理超时，请稍后再试，或在更多选项中延长等待时间。');
       if (error.name === 'TypeError') throw new Error('无法访问局域网节点。请确认设备在同一网络、IP 和端口正确，并允许浏览器访问本地网络；节点需支持本网站的 CORS 请求。');

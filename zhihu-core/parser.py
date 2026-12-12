@@ -348,6 +348,12 @@ class ZhihuExtractor:
                 raise IncompleteContent('页面未提供回答正文，可能需要重新登录或没有访问权限。')
             return self._doc_from_answer(ans, entities)
 
+        if kind == "pin":
+            pin = (entities.get("pins") or {}).get(ids[0])
+            if not pin:
+                return None
+            return self._doc_from_pin(pin, entities)
+
         if kind == "question":
             qid = ids[0]
             q = (entities.get("questions") or {}).get(qid)
@@ -454,6 +460,49 @@ class ZhihuExtractor:
         )
         doc.extra["question_id"] = qid
         return doc
+
+    def _doc_from_pin(self, pin: dict, entities: dict) -> Doc:
+        author = pin.get("author", {}) or {}
+        if isinstance(author, str):
+            author = (entities.get("users") or {}).get(author) or {}
+        name = author.get("name", "") if isinstance(author, dict) else ""
+        parts, images = [], []
+        content = pin.get("content")
+        if isinstance(content, list):
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                btype = str(block.get("type", ""))
+                if btype == "image":
+                    url = (block.get("originalUrl") or block.get("url")
+                           or block.get("thumbnail") or "")
+                    if url:
+                        images.append(_absolutize(str(url)))
+                        parts.append("![图片](%s)" % _absolutize(str(url)))
+                else:
+                    text = str(block.get("content") or block.get("text") or "")
+                    if text.strip():
+                        parts.append(self.conv.convert(text) if "<" in text else text.strip())
+                        images.extend(self.conv.images)
+        elif isinstance(content, str) and content.strip():
+            parts.append(self.conv.convert(content) if "<" in content else content.strip())
+            images.extend(self.conv.images)
+        body_md = "\n\n".join(p for p in parts if p.strip())
+        if not body_md.strip():
+            raise IncompleteContent("页面未提供想法正文，可能需要重新登录或没有访问权限。")
+        first_line = body_md.strip().splitlines()[0].strip().lstrip("# ").strip()
+        title = (first_line[:40] + "…") if len(first_line) > 40 else (first_line or "知乎想法")
+        url = f"https://www.zhihu.com/pin/{pin.get('id', '')}"
+        published = _ts_to_str(pin.get("createdTime") or pin.get("created") or pin.get("updatedTime"))
+        voteup = int(pin.get("likeCount") or pin.get("voteupCount") or 0)
+        comment_count = int(pin.get("commentCount") or 0)
+        markdown = _build_markdown(
+            title=title, source="知乎想法", body=body_md, author=name,
+            published=published, voteup=voteup, comment_count=comment_count, url=url)
+        return Doc(url=url, kind="pin", id=str(pin.get("id", "")), title=title,
+                   author=name, published=published, voteup=voteup,
+                   comment_count=comment_count, markdown=markdown,
+                   text=_md_to_text(markdown), images=images, source="知乎想法")
 
     def _doc_from_question(self, q: dict, entities: dict) -> Doc:
         qid = str(q.get("id", ""))

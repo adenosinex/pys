@@ -180,6 +180,8 @@ class CookieManager:
             if self.checked and self.checked[0] == fingerprint:
                 validation = self.checked[1]
             return {'configured': configured, 'test_url': test_url, 'updated_at': record.get('updated_at'),
+                    'first_saved_at': record.get('first_saved_at'),
+                    'renew_count': record.get('renew_count') or 0,
                     'validation': validation if configured else {
                         'valid': False, 'state': 'not_configured', 'message': '尚未配置知乎 Cookie。'}}
 
@@ -247,17 +249,47 @@ class CookieManager:
             validation = self._check(cookie, url)
             with self.lock:
                 previous = self._load()
-                record = {'cookie': cookie, 'test_url': url, 'updated_at': timestamp(), 'validation': validation}
+                record = {'cookie': cookie, 'test_url': url, 'updated_at': timestamp(), 'validation': validation,
+                          'first_saved_at': previous.get('first_saved_at') or timestamp(), 'renew_count': 0}
                 if previous.get('cookie') != cookie or previous.get('test_url') != url:
                     self.store.write(record)
                 else:
                     record['updated_at'] = previous.get('updated_at')
+                    record['first_saved_at'] = previous.get('first_saved_at') or record['updated_at']
+                    record['renew_count'] = previous.get('renew_count') or 0
                 self.record = record
                 self.loaded_until = time.monotonic() + 60
                 self.checked = (self.fingerprint(cookie, url), validation)
             return self.status()
         finally:
             self.slot.release()
+
+    def renew(self, cookie):
+        """Persist a cookie renewed from a Set-Cookie response.
+
+        No re-validation: the value was just issued by Zhihu on a
+        successful response. Returns True when the stored value changed.
+        Tracks first_saved_at (lineage start) and renew_count so the
+        survival of one cookie lineage can be observed.
+        """
+        cookie = normalize_cookie(cookie)
+        with self.lock:
+            record = self._load()
+            if record.get('cookie') == cookie:
+                return False
+            new_record = {'cookie': cookie,
+                          'test_url': record.get('test_url', DEFAULT_TEST_URL),
+                          'updated_at': timestamp(),
+                          'validation': record.get('validation') or {
+                              'valid': False, 'state': 'unchecked', 'message': '尚未测试。'},
+                          'first_saved_at': record.get('first_saved_at')
+                              or record.get('updated_at') or timestamp(),
+                          'renew_count': (record.get('renew_count') or 0) + 1}
+            self.store.write(new_record)
+            self.record = new_record
+            self.loaded_until = time.monotonic() + 60
+            self.checked = self.preview = None
+        return True
 
     def remove(self):
         self._acquire()

@@ -10,7 +10,7 @@ import re
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 import zlib
 
 if __package__:
@@ -33,7 +33,7 @@ class ZhihuError(RuntimeError):
 
 def target_url(value: str) -> tuple[str, str, tuple[str, ...]]:
     """Accept known Zhihu paths and always fetch the canonical HTTPS URL."""
-    error = ZhihuError('请提供有效的知乎专栏文章、回答或问题链接。', 'invalid_url', 400)
+    error = ZhihuError('请提供有效的知乎专栏文章、回答、问题或想法链接。', 'invalid_url', 400)
     if not isinstance(value, str) or len(value) > 8000:
         raise error
     value = value.strip()
@@ -54,7 +54,8 @@ def target_url(value: str) -> tuple[str, str, tuple[str, ...]]:
     if host in {'zhihu.com', 'www.zhihu.com', 'm.zhihu.com'}:
         for kind, pattern in [('answer', r'/question/([0-9]{1,30})/answer/([0-9]{1,30})'),
                               ('answer', r'/answer/([0-9]{1,30})'),
-                              ('question', r'/question/([0-9]{1,30})')]:
+                              ('question', r'/question/([0-9]{1,30})'),
+                              ('pin', r'/pin/([0-9]{1,30})')]:
             match = re.fullmatch(pattern, path)
             if match:
                 return 'https://www.zhihu.com' + path, kind, match.groups()
@@ -134,6 +135,98 @@ def _read_page(response, limit: int, deadline: float) -> str:
     return body.decode('utf-8-sig', errors='replace'), size
 
 
+def _apply_set_cookie(cookie, set_cookie_values):
+    """Merge Set-Cookie headers into a Cookie header value.
+
+    Returns the new Cookie header string, or None if nothing changed.
+    A Set-Cookie with Max-Age=0 (or an Expires date in the past) deletes
+    that cookie name. Values are taken up to the first ';'.
+    """
+    if not set_cookie_values:
+        return None
+    pairs = {}
+    order = []
+    for part in cookie.split(';'):
+        part = part.strip()
+        if not part:
+            continue
+        name, sep, value = part.partition('=')
+        if not sep:
+            continue
+        name = name.strip()
+        if name not in pairs:
+            order.append(name)
+        pairs[name] = value.strip()
+    changed = False
+    for header in set_cookie_values:
+        first = header.split(';', 1)[0].strip()
+        name, sep, value = first.partition('=')
+        if not sep:
+            continue
+        name = name.strip()
+        value = value.strip()
+        lowered = header.lower()
+        deleted = False
+        if 'max-age=0' in lowered.replace(' ', ''):
+            deleted = True
+        else:
+            import re as _re
+            m = _re.search(r'(?:^|;)\s*expires\s*=\s*([^;]+)', header, _re.IGNORECASE)
+            if m:
+                try:
+                    from email.utils import parsedate_to_datetime
+                    from datetime import timezone as _tz
+                    exp = parsedate_to_datetime(m.group(1).strip())
+                    if exp is not None:
+                        if exp.tzinfo is None:
+                            exp = exp.replace(tzinfo=_tz.utc)
+                        from datetime import datetime as _dt
+                        if exp <= _dt.now(_tz.utc):
+                            deleted = True
+                except (ValueError, TypeError, OverflowError):
+                    pass
+        if deleted:
+            if name in pairs:
+                del pairs[name]
+                order.remove(name)
+                changed = True
+            continue
+        if pairs.get(name) != value:
+            pairs[name] = value
+            if name not in order:
+                order.append(name)
+            changed = True
+    if not changed:
+        return None
+    return '; '.join('%s=%s' % (n, pairs[n]) for n in order if n in pairs)
+
+
+def _fetch_via_crawlmd(url, cookie, timeout, max_bytes, stats):
+    """Shared fetch backend (crawlmd): this app keeps cookie storage + parsing only."""
+    import json as _json, os as _os
+    base = _os.environ.get('CRAWLMD_URL', 'http://127.0.0.1:19672')
+    payload = _json.dumps({'url': url, 'mode': 'http', 'format': 'html',
+                           'headers': {'Cookie': cookie, 'Referer': 'https://www.zhihu.com/',
+                                       'Accept-Language': 'zh-CN,zh;q=0.9'}}).encode()
+    req = Request(base + '/api/fetch', data=payload,
+                  headers={'Content-Type': 'application/json'})
+    with closing(urlopen(req, timeout=timeout + 10)) as resp:
+        d = _json.loads(resp.read().decode('utf-8'))
+    if not d.get('ok'):
+        raise ZhihuError('共享抓取接口失败：' + str(d.get('error', ''))[:120], 'network_error', 502)
+    try:
+        target_url(d.get('final_url') or url)
+    except ZhihuError:
+        raise ZhihuError('知乎跳转到了登录、验证或不支持的页面。', 'login_required', 422) from None
+    html = d.get('html') or ''
+    if stats is not None:
+        stats['fetched_bytes'] = len(html.encode('utf-8'))
+        updated = _apply_set_cookie(cookie, d.get('set_cookie') or [])
+        if updated is not None and updated != cookie:
+            stats['updated_cookie'] = updated
+    return html
+
+
 def fetch_html(url: str, cookie: str, *, timeout=DEFAULT_TIMEOUT, max_bytes=MAX_HTML_BYTES,
                stats=None) -> str:
     url, _, _ = target_url(url)
@@ -142,6 +235,14 @@ def fetch_html(url: str, cookie: str, *, timeout=DEFAULT_TIMEOUT, max_bytes=MAX_
         raise ValueError('timeout must be between 0 and 60 seconds')
     if not isinstance(max_bytes, int) or not 0 < max_bytes <= 8 * 1024 * 1024:
         raise ValueError('max_bytes must be between 1 and 8 MiB')
+    import os as _os
+    if not _os.environ.get('CRAWLMD_OFF'):
+        try:
+            return _fetch_via_crawlmd(url, cookie, timeout, max_bytes, stats)
+        except ZhihuError:
+            raise
+        except Exception:
+            pass  # shared interface unreachable: fall back to direct fetch
     opener = build_opener(_NoRedirect())
     deadline = time.monotonic() + timeout
     for redirects in range(4):
@@ -177,6 +278,13 @@ def fetch_html(url: str, cookie: str, *, timeout=DEFAULT_TIMEOUT, max_bytes=MAX_
                 html, fetched_bytes = _read_page(response, max_bytes, deadline)
                 if stats is not None:
                     stats['fetched_bytes'] = fetched_bytes
+                    try:
+                        set_cookie = response.headers.get_all('Set-Cookie', [])
+                    except Exception:
+                        set_cookie = []
+                    updated = _apply_set_cookie(cookie, set_cookie)
+                    if updated is not None and updated != cookie:
+                        stats['updated_cookie'] = updated
                 return html
         except (URLError, OSError, EOFError, HTTPException, zlib.error):
             raise ZhihuError('连接知乎失败、超时或响应不完整，请检查节点网络。', 'network_error', 502) from None

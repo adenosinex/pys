@@ -7,7 +7,55 @@ let cookieBusy = false;
 let cookieTimer = null;
 let cookieGeneration = 0;
 
-async function api(path, body, signal) {
+// --- hwd backend (switchable; shoc-local is the fallback) ---
+// The hwd backend is a copy of this app on hwd, reached directly at
+// https://139.9.100.221/zhihu (IP-direct; domain is SNI-blocked). shoc mints a
+// time-limited token (/api/hwd-token); the frontend attaches it to
+// every hwd call. Any hwd failure falls back to shoc-local.
+let hwdCfg = null;            // {base_url, token, expires_at} | false (disabled) | null (unknown)
+let hwdCheckedAt = 0;
+let hwdCoolUntil = 0;
+let lastApiPath = '';            // 'hwd' | 'local' | '' (path used by the most recent api() call)
+
+async function getHwdCfg(force) {
+  const now = Date.now();
+  if (!force && hwdCfg && hwdCfg !== false && hwdCfg.expires_at * 1000 > now + 30000) return hwdCfg;
+  if (!force && hwdCfg === false && now - hwdCheckedAt < 60000) return null;
+  hwdCheckedAt = now;
+  try {
+    const r = await fetch('/api/hwd-token', {credentials: 'same-origin', cache: 'no-store'});
+    const d = await r.json();
+    if (d && d.ok && d.base_url && d.token) {
+      hwdCfg = {base_url: d.base_url, token: d.token, expires_at: d.expires_at};
+      return hwdCfg;
+    }
+  } catch (e) { /* hwd disabled or shoc unreachable: use local */ }
+  hwdCfg = false;
+  return null;
+}
+
+async function apiVia(url, token, body, signal) {
+  const options = {cache: 'no-store', signal};
+  options.headers = {'Authorization': 'Bearer ' + token};
+  if (body !== undefined) {
+    options.method = 'POST';
+    options.headers['Content-Type'] = 'application/json';
+    options.body = JSON.stringify(body);
+  }
+  const response = await fetch(url, options);
+  let data;
+  try { data = await response.json(); }
+  catch { throw new Error(`服务暂时不可用（${response.status}），请稍后重试。`); }
+  if (!response.ok) {
+    const error = new Error(data.error || '请求失败，请重试。');
+    error.status = response.status;
+    error.code = data.code;
+    throw error;
+  }
+  return data;
+}
+
+async function apiLocal(path, body, signal) {
   const options = {credentials: 'same-origin', cache: 'no-store', signal};
   if (body !== undefined) {
     options.method = 'POST';
@@ -25,6 +73,58 @@ async function api(path, body, signal) {
     throw error;
   }
   return data;
+}
+
+async function api(path, body, signal) {
+  // Prefer hwd (fast domestic); fall back to shoc-local on any failure.
+  if (Date.now() < hwdCoolUntil) { lastApiPath = 'local'; return apiLocal(path, body, signal); }
+  const cfg = await getHwdCfg();
+  if (cfg) {
+    // The panel prefix adapter rewrites API literals in this file to
+    // '/web/zhihu-core/...' for shoc-local routing; the hwd backend
+    // only serves bare API paths, so strip the prefix here.
+    const hwdPath = path.replace(/^\/web\/zhihu-core/, '');
+    try {
+      const _d = await apiVia(cfg.base_url + hwdPath, cfg.token, body, signal);
+      lastApiPath = 'hwd';
+      return _d;
+    } catch (e) {
+      if (e && e.status === 401) {
+        const fresh = await getHwdCfg(true);
+        if (fresh) {
+          try { const _d2 = await apiVia(fresh.base_url + hwdPath, fresh.token, body, signal); lastApiPath = 'hwd'; return _d2; }
+          catch (e2) { /* fall through to local */ }
+        }
+      }
+      // hwd failing: cool down 30s, then fall back to local for this call.
+      hwdCoolUntil = Date.now() + 30000;
+    }
+  }
+  lastApiPath = 'local';
+  return apiLocal(path, body, signal);
+}
+
+// --- extract path indicator, bound to each output: 直连 (hwd) vs 国外 (shoc-local) ---
+function normalizePath(path) {
+  return path === 'hwd' ? 'hwd' : path === 'local' ? 'local' : '';
+}
+function makePathBadge(path) {
+  const p = normalizePath(path);
+  if (!p) return null;
+  const el = document.createElement('span');
+  el.className = 'badge path-badge';
+  el.dataset.path = p;
+  el.title = '本次结果走的通道';
+  el.textContent = p === 'hwd' ? '直连' : '国外';
+  return el;
+}
+function setOutputPathBadge(id, path) {
+  const el = $(id);
+  if (!el) return;
+  const p = normalizePath(path);
+  el.dataset.path = p;
+  el.textContent = p === 'hwd' ? '直连' : p === 'local' ? '国外' : '';
+  el.hidden = !p;
 }
 
 function showAccount(username) {
@@ -466,7 +566,7 @@ window.onYtTaskProgress = ytTaskProgress;
 
 // Clipboard workflow follows the supplied page: read/extract, then click/copy.
 const flow = {links: [], selected: '', busy: false, reading: false, copying: false,
-  phase: 'idle', controller: null, generation: 0, lastCopiedText: ''};
+  phase: 'idle', controller: null, generation: 0, lastCopiedText: '', lastFetchedUrl: ''};
 const zen = {on: false};
 let linkTimer = null;
 let toastTimer = null;
@@ -490,6 +590,7 @@ function controls() {
   $('oneClick').disabled = busy;
   $('copy').disabled = !currentResult || busy;
   $('download').disabled = !currentResult || busy;
+  $('refresh-result').disabled = !currentResult || busy;
   $('cancel-extract').hidden = !flow.busy;
   $('oneClick').classList.toggle('ready', flow.phase === 'ready');
   $('oneClick').textContent = flow.reading ? '读取剪贴板…' : flow.busy ? '正在提取…'
@@ -510,7 +611,7 @@ function armCopy() {
   controls();
 }
 
-const TEXT_URL_RE = /https?:\/\/[^\s"'<>《》「」『』【】（）()[\]{}，,。；;、！!…]+|(?:(?:zhuanlan\.|www\.|m\.)?zhihu\.com|(?:www\.|m\.|music\.)?youtube\.com|youtu\.be)\/[^\s"'<>《》「」『』【】（）()[\]{}，,。；;、！!…]+/gi;
+const TEXT_URL_RE = /https?:\/\/[^\s"'<>《》「」『』【】（）()[\]{}，,。；;、！!…]+|(?:(?:zhuanlan\.|www\.|m\.)?zhihu\.com|(?:www\.|m\.|music\.)?youtube\.com|youtu\.be|(?:www\.|m\.)?bilibili\.com|b23\.tv)\/[^\s"'<>《》「」『』【】（）()[\]{}，,。；;、！!…]+/gi;
 
 function classifyLink(raw) {
   let value = raw.replace(/[.,;:!?。，；：！？、)\]}>》」』"'…]+$/g, '');
@@ -523,10 +624,29 @@ function classifyLink(raw) {
   const routed = window.siteSettingsUI.classify(parsed);
   if (routed) return routed;
   if (['douyin.com', 'www.douyin.com', 'v.douyin.com', 'iesdouyin.com', 'www.iesdouyin.com'].includes(host)) {
-    return {url: value, kind: '抖音视频', tail: host + path, media: 'video'};
+    // Douyin takes the built-in transcription pipeline (async
+    // task, same as YouTube/Bilibili): subtitle first, then audio
+    // download + ffmpeg extract + Mac ASR.
+    return {url: value, kind: '抖音视频', tail: host + path};
+  }
+  if (host === 'mp.weixin.qq.com') {
+    // WeChat Official Account article: the body is embedded in the
+    // static HTML, so the built-in fetcher handles it (no cookie,
+    // no headless browser). Short form /s/<id> is canonical; long
+    // form /s?__biz=...&mid=...&sn=... keeps its query.
+    let match;
+    if ((match = /^\/s\/([0-9A-Za-z_-]+)$/.exec(path))) {
+      return {url: 'https://mp.weixin.qq.com' + path, kind: '公众号文章', tail: 'mp.weixin.qq.com/s/' + match[1]};
+    }
+    if (path === '/s' && parsed.search) {
+      return {url: value, kind: '公众号文章', tail: host + path};
+    }
+    return null;
   }
   if (['bilibili.com', 'www.bilibili.com', 'm.bilibili.com', 'b23.tv'].includes(host)) {
-    return {url: value, kind: 'B站视频', tail: host + path, media: 'video'};
+    // Bilibili takes the built-in transcription pipeline (async
+    // task, same as YouTube/Douyin).
+    return {url: value, kind: 'B站视频', tail: host + path};
   }
   let match;
   if (host === 'zhuanlan.zhihu.com' && (match = /^\/p\/([0-9]{1,30})$/.exec(path))) {
@@ -541,6 +661,9 @@ function classifyLink(raw) {
   }
   if ((match = /^\/question\/([0-9]{1,30})$/.exec(path))) {
     return {url: 'https://www.zhihu.com' + path, kind: '问题', tail: 'question/' + match[1]};
+  }
+  if ((match = /^\/pin\/([0-9]{1,30})$/.exec(path))) {
+    return {url: 'https://www.zhihu.com' + path, kind: '想法', tail: 'pin/' + match[1]};
   }
   return null;
 }
@@ -603,12 +726,14 @@ function resetExtraction({quiet = false} = {}) {
   currentResult = null;
   flow.selected = '';
   flow.lastCopiedText = '';
+  flow.lastFetchedUrl = '';
   $('url').value = '';
   $('content').textContent = '';
   $('result-title').textContent = '';
   $('result-meta').textContent = '';
   $('result-source').hidden = true;
   $('result-source').removeAttribute('href');
+  $('fetch-direct-link').hidden = true;
   $('result').hidden = true;
   $('video-panel').hidden = true;
   $('video-result').hidden = true;
@@ -624,18 +749,198 @@ function resetExtraction({quiet = false} = {}) {
   if (!quiet) $('url').focus();
 }
 
-async function extractContent({copyOnNextClick = false} = {}) {
+// ---- 浏览器缓存：同一链接重复提取直接返回上次结果 ----
+// 缓存键 = 输出格式 + 是否保留图片 + 链接；只存正文提取结果
+// （视频直链会过期，不缓存）。上限 30 条、单条正文 200KB，超出不存。
+const EXTRACT_CACHE_KEY = 'zhihu_extract_cache_v1';
+const EXTRACT_CACHE_MAX_ENTRIES = 30;
+const EXTRACT_CACHE_MAX_BYTES = 200 * 1024;
+
+function extractCacheKey(url, format, keepImages) {
+  return format + '|' + (keepImages ? 'img' : 'noimg') + '|' + url;
+}
+
+function readExtractCache() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(EXTRACT_CACHE_KEY) || '{}');
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch { return {}; }
+}
+
+function writeExtractCache(map) {
+  try { localStorage.setItem(EXTRACT_CACHE_KEY, JSON.stringify(map)); } catch {}
+}
+
+function getCachedExtract(url, format, keepImages) {
+  const entry = readExtractCache()[extractCacheKey(url, format, keepImages)];
+  return entry && typeof entry.content === 'string' ? entry : null;
+}
+
+function saveCachedExtract(url, format, keepImages, data) {
+  if (typeof data.content !== 'string' || !data.content) return;
+  if (new TextEncoder().encode(data.content).length > EXTRACT_CACHE_MAX_BYTES) return;
+  const map = readExtractCache();
+  map[extractCacheKey(url, format, keepImages)] = {
+    url, format, keepImages,
+    title: data.title || '', author: data.author || '', published: data.published || '',
+    content: data.content, kind: data.kind || '', origin: data.origin || '',
+    stats: data.stats || null, path: normalizePath(data.path), savedAt: Date.now(),
+  };
+  const entries = Object.entries(map).sort((a, b) => (b[1].savedAt || 0) - (a[1].savedAt || 0));
+  const trimmed = {};
+  for (const [key, value] of entries.slice(0, EXTRACT_CACHE_MAX_ENTRIES)) trimmed[key] = value;
+  writeExtractCache(trimmed);
+}
+
+// ---- 最近任务：上一次的结果保留在顶部，最多 2 条，点一下复制 ----
+const HISTORY_KEY = 'zhihu_extract_history_v1';
+const HISTORY_MAX = 2;
+
+function readHistory() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]');
+    return Array.isArray(parsed) ? parsed.filter(e => e && typeof e.content === 'string' && e.content) : [];
+  } catch { return []; }
+}
+
+function writeHistory(list) {
+  try { localStorage.setItem(HISTORY_KEY, JSON.stringify(list.slice(0, HISTORY_MAX))); } catch {}
+}
+
+function historyLabel(entry) {
+  return (entry.title || '').trim() || (entry.url || '').trim() || '提取结果';
+}
+
+function renderHistory() {
+  const box = $('history');
+  if (!box) return;
+  const list = readHistory();
+  box.replaceChildren();
+  box.hidden = list.length === 0;
+  if (!list.length) return;
+  const head = document.createElement('div');
+  head.className = 'hist-head';
+  head.textContent = '最近任务（点击复制）';
+  box.appendChild(head);
+  list.forEach((entry, index) => {
+    const row = document.createElement('button');
+    row.type = 'button';
+    row.className = 'hist-row';
+    row.dataset.index = String(index);
+    const label = document.createElement('span');
+    label.className = 'hist-label';
+    label.textContent = historyLabel(entry);
+    const time = document.createElement('span');
+    time.className = 'hist-time';
+    time.textContent = entry.savedAt ? new Date(entry.savedAt).toLocaleString() : '';
+    const badge = makePathBadge(entry.path);
+    if (badge) row.append(label, badge, time); else row.append(label, time);
+    box.appendChild(row);
+  });
+}
+
+function archiveCurrentResult() {
+  if (!currentResult || typeof currentResult.content !== 'string' || !currentResult.content) return;
+  const url = flow.lastFetchedUrl || flow.selected || '';
+  const list = readHistory().filter(e => e.url !== url);
+  const entry = {url, title: currentResult.title || '', kind: currentResult.kind || '',
+    content: currentResult.content, path: normalizePath(currentResult.path), savedAt: Date.now()};
+  if (new TextEncoder().encode(entry.content).length > EXTRACT_CACHE_MAX_BYTES) {
+    entry.content = entry.content.slice(0, 200000);
+  }
+  list.unshift(entry);
+  writeHistory(list);
+  renderHistory();
+}
+
+async function copyHistoryItem(index) {
+  const entry = readHistory()[index];
+  if (!entry || typeof entry.content !== 'string' || !entry.content) return;
+  const copied = await copyText(entry.content);
+  if (copied) {
+    flow.lastCopiedText = entry.content.trim().slice(0, 65536);
+    toast('已复制');
+  } else {
+    extractMessage('自动复制未成功，请重试。', 'warning');
+  }
+}
+
+$('history').addEventListener('click', event => {
+  const row = event.target.closest('button.hist-row');
+  if (!row) return;
+  copyHistoryItem(Number(row.dataset.index));
+});
+
+function renderExtractResult(data, {fromCache = false, elapsedMs = null, copyOnNextClick = false} = {}) {
+  // Bind the path to THIS output: a fresh fetch takes the path that
+  // produced it; a cached result keeps its original fetch path.
+  data.path = fromCache ? normalizePath(data.path)
+    : data.kind === 'proxy' ? '' : normalizePath(lastApiPath);
+  currentResult = data;
+  setOutputPathBadge('result-path-badge', data.path);
+  $('fetch-direct-link').hidden = !['bilibili', 'douyin'].includes(data.kind);
+  $('result-title').textContent = data.title || '提取结果';
+  $('result-meta').textContent = [data.author, data.published].filter(Boolean).join(' · ') || '—';
+  const kb = n => n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : n >= 1024 ? (n / 1024).toFixed(1) + ' KB' : n + ' B';
+  const parts = [];
+  if (fromCache) {
+    parts.push('来自浏览器缓存');
+    if (data.savedAt) parts.push(new Date(data.savedAt).toLocaleString());
+  } else if (typeof elapsedMs === 'number') {
+    parts.push('用时 ' + (elapsedMs >= 1000 ? (elapsedMs / 1000).toFixed(1) + ' 秒' : elapsedMs + ' 毫秒'));
+  }
+  if (typeof data.stats?.fetched_bytes === 'number') parts.push('拉取 ' + kb(data.stats.fetched_bytes));
+  if (data.origin) parts.push('来源 ' + data.origin);
+  const outBytes = new TextEncoder().encode(data.content).length;
+  parts.push('输出 ' + kb(outBytes) + '（' + data.content.length.toLocaleString() + ' 字）');
+  $('result-meta').textContent += ' · ' + parts.join(' · ');
+  $('result-source').href = flow.selected;
+  $('result-source').hidden = false;
+  $('content').textContent = data.content;
+  $('result').hidden = false;
+  $('copy').textContent = '一键复制';
+  $('copy').classList.remove('done');
+  flow.phase = 'idle';
+  if (copyOnNextClick || zen.on) {
+    armCopy();
+    extractMessage('✓ 正文已提取。再次点击「一键获取」或页面空白处即可复制。', 'success');
+    toast(fromCache ? '已从缓存读取，再点一次复制正文' : '已提取，再点一次复制正文', 2600);
+  } else {
+    $('status').textContent = fromCache ? '已从缓存读取 ✓' : '提取完成 ✓';
+    extractMessage(fromCache ? '已从浏览器缓存读取（内容与上次相同）' : '提取成功', 'success');
+  }
+}
+
+async function extractContent({copyOnNextClick = false, forceRefresh = false} = {}) {
   if (!activeUsername || flow.busy || flow.reading || flow.copying) return false;
   renderLinks();
   const selectedLink = flow.links.find(link => link.url === flow.selected);
-  if (selectedLink?.media === 'video'
-      || (!flow.selected && /BV[0-9A-Za-z]{10}/.test($('url').value))) {
+  if (selectedLink?.media === 'video') {
     return extractVideo({copyOnNextClick});
+  }
+  if (!flow.selected) {
+    // A bare BV number with no recognized link: synthesize the
+    // standard video URL and take the async transcription path.
+    const bv = /BV[0-9A-Za-z]{10}/.exec($('url').value);
+    if (bv) flow.selected = 'https://www.bilibili.com/video/' + bv[0] + '/';
   }
   if (!flow.selected) {
     extractMessage('没有识别到支持的链接。请粘贴知乎、YouTube、抖音、B站或已配置网站的完整链接。', 'warning');
     $('url').focus();
     return false;
+  }
+  if (currentResult?.content && flow.selected && flow.selected !== flow.lastFetchedUrl) archiveCurrentResult();
+  flow.lastFetchedUrl = flow.selected;
+  const format = $('format').value;
+  const keepImages = $('keep-images').checked;
+  if (!forceRefresh) {
+    const cached = getCachedExtract(flow.selected, format, keepImages);
+    if (cached) {
+      disarmCopy();
+      renderExtractResult(cached, {fromCache: true, copyOnNextClick});
+      controls();
+      return true;
+    }
   }
   disarmCopy();
   const generation = ++flow.generation;
@@ -645,35 +950,19 @@ async function extractContent({copyOnNextClick = false} = {}) {
   flow.phase = 'extracting';
   currentResult = null;
   $('result').hidden = true;
+  $('fetch-direct-link').hidden = true;
   $('content').textContent = '';
   $('status').textContent = '正在提取…';
   extractMessage('正在读取页面，请稍候…', 'pending');
   controls();
   try {
     const startedAt = performance.now();
-    const data = await window.siteSettingsUI.extract(flow.selected, $('format').value,
-      {keep_images: $('keep-images').checked}, controller.signal);
+    const data = await window.siteSettingsUI.extract(flow.selected, format,
+      {keep_images: keepImages}, controller.signal);
     if (generation !== flow.generation || !activeUsername) return false;
     if (typeof data.content !== 'string' || !data.content.trim()) throw new Error('请求成功，但没有获取到正文。');
-    currentResult = data;
-    $('result-title').textContent = data.title || '提取结果';
-    $('result-meta').textContent = [data.author, data.published].filter(Boolean).join(' · ') || '—';
-    { const elapsedMs = Math.round(performance.now() - startedAt); const kb = n => n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : n >= 1024 ? (n / 1024).toFixed(1) + ' KB' : n + ' B'; const parts = ['用时 ' + (elapsedMs >= 1000 ? (elapsedMs / 1000).toFixed(1) + ' 秒' : elapsedMs + ' 毫秒')]; if (typeof data.stats?.fetched_bytes === 'number') parts.push('拉取 ' + kb(data.stats.fetched_bytes)); if (data.origin) parts.push('来源 ' + data.origin); const outBytes = new TextEncoder().encode(data.content).length; parts.push('输出 ' + kb(outBytes) + '（' + data.content.length.toLocaleString() + ' 字）'); $('result-meta').textContent += ' · ' + parts.join(' · '); }
-    $('result-source').href = flow.selected;
-    $('result-source').hidden = false;
-    $('content').textContent = data.content;
-    $('result').hidden = false;
-    $('copy').textContent = '一键复制';
-    $('copy').classList.remove('done');
-    flow.phase = 'idle';
-    if (copyOnNextClick || zen.on) {
-      armCopy();
-      extractMessage('✓ 正文已提取。再次点击「一键获取」或页面空白处即可复制。', 'success');
-      toast('已提取，再点一次复制正文', 2600);
-    } else {
-      $('status').textContent = '提取完成 ✓';
-      extractMessage('提取成功', 'success');
-    }
+    saveCachedExtract(flow.selected, format, keepImages, data);
+    renderExtractResult(data, {fromCache: false, elapsedMs: Math.round(performance.now() - startedAt), copyOnNextClick});
     return true;
   } catch (error) {
     if (generation !== flow.generation || error.name === 'AbortError') return false;
@@ -702,8 +991,30 @@ async function readClipboardText() {
   return text.slice(0, 65536);
 }
 
+// Shared by the synchronous Douyin parse and the lazy "fetch direct
+// link" action on Bilibili transcription results: renders the video
+// panel (player + download + copy/open direct link).
+function renderVideoResult(data) {
+  $('video-title').textContent = data.title || data.id;
+  $('video-platform').textContent = data.platform_name + ' · ' + data.quality;
+  videoUsingProxy = false;
+  $('video-player').src = data.play_url;
+  $('video-download').href = videoStreamUrl(data, true);
+  $('video-download').textContent = data.audio_only ? '下载音频' : '下载视频';
+  $('video-open').href = data.play_url;
+  $('video-status').textContent = '';
+  $('video-message').textContent = '';
+  $('video-result').hidden = false;
+  $('video-panel').hidden = false;
+  data.path = normalizePath(lastApiPath);
+  setOutputPathBadge('video-path-badge', data.path);
+}
+
 async function extractVideo({copyOnNextClick = false} = {}) {
   disarmCopy();
+  const videoUrl = flow.selected || $('url').value.trim();
+  if (currentResult?.content && videoUrl && videoUrl !== flow.lastFetchedUrl) archiveCurrentResult();
+  flow.lastFetchedUrl = videoUrl;
   const generation = ++flow.generation;
   flow.busy = true;
   flow.phase = 'extracting';
@@ -720,8 +1031,20 @@ async function extractVideo({copyOnNextClick = false} = {}) {
     if (generation !== flow.generation || !activeUsername) return false;
     videoResult = data;
     if (data.subtitle_text) {
-      currentResult = {title: data.title || '字幕', author: data.platform_name || '',
-        published: '', content: data.subtitle_text, format: 'text'};
+      // 字幕正文默认带元信息头（标题、来源、原文链接），与转写/文章
+      // 路径一致；否则复制/下载到的只是裸字幕，丢了标题和出处。
+      const subTitle = data.title || '字幕';
+      const subSource = data.platform_name || '';
+      const subUrl = data.page_url || data.referer || '';
+      const subHeader = ['标题：' + subTitle,
+        subSource ? '来源：' + subSource : '',
+        subUrl ? '原文链接：' + subUrl : ''].filter(Boolean).join('\n') + '\n\n';
+      const subContent = subHeader + data.subtitle_text;
+      currentResult = {title: subTitle, author: subSource,
+        published: '', content: subContent, format: 'text',
+        path: normalizePath(lastApiPath)};
+      setOutputPathBadge('result-path-badge', currentResult.path);
+      $('fetch-direct-link').hidden = true;
       $('result-title').textContent = data.title || '字幕原文';
       const elapsedMs = Math.round(performance.now() - startedAt);
       const parts = ['用时 ' + (elapsedMs >= 1000 ? (elapsedMs / 1000).toFixed(1) + ' 秒' : elapsedMs + ' 毫秒'),
@@ -730,7 +1053,7 @@ async function extractVideo({copyOnNextClick = false} = {}) {
         + ' · ' + parts.join(' · ');
       const src = data.page_url || data.referer;
       if (src) { $('result-source').href = src; $('result-source').hidden = false; }
-      $('content').textContent = data.subtitle_text;
+      $('content').textContent = subContent;
       $('result').hidden = false;
       $('copy').textContent = '一键复制';
       $('copy').classList.remove('done');
@@ -745,17 +1068,7 @@ async function extractVideo({copyOnNextClick = false} = {}) {
       }
       return true;
     }
-    $('video-title').textContent = data.title || data.id;
-    $('video-platform').textContent = data.platform_name + ' · ' + data.quality;
-    videoUsingProxy = false;
-    $('video-player').src = data.play_url;
-    $('video-download').href = videoStreamUrl(data, true);
-    $('video-download').textContent = data.audio_only ? '下载音频' : '下载视频';
-    $('video-open').href = data.play_url;
-    $('video-status').textContent = '';
-    $('video-message').textContent = '';
-    $('video-result').hidden = false;
-    $('video-panel').hidden = false;
+    renderVideoResult(data);
     flow.phase = 'idle';
     $('status').textContent = '解析完成 ✓';
     extractMessage(data.audio_only ? '该视频没有音画合成流，已改为只取音频（保证有声音）。' : '视频解析成功', 'success');
@@ -815,6 +1128,49 @@ async function fromClipboard({extractImmediately = true} = {}) {
       controls();
     }
   }
+}
+
+// 「一键获取」：每次点击先读剪贴板。有新链接就取新任务；
+// 否则复制上一次的正文（没有正文时回落到输入框里的链接）。
+async function oneClickAction() {
+  if (!activeUsername || flow.busy || flow.reading || flow.copying) return;
+  const generation = flow.generation;
+  flow.reading = true;
+  controls();
+  let clipText = '';
+  try { clipText = await readClipboardText(); } catch { clipText = ''; }
+  if (generation !== flow.generation || !activeUsername) {
+    flow.reading = false;
+    controls();
+    return;
+  }
+  flow.reading = false;
+  controls();
+  const clipLinks = clipText ? extractLinks(clipText) : [];
+  const lastUrl = flow.lastFetchedUrl || flow.selected || '';
+  const newLink = clipLinks.find(link => link.url !== lastUrl);
+  if (newLink) {
+    disarmCopy();
+    $('url').value = clipText;
+    renderLinks();
+    flow.selected = newLink.url;
+    renderLinks();
+    await extractContent({copyOnNextClick: true});
+    return;
+  }
+  if (currentResult && typeof currentResult.content === 'string' && currentResult.content) {
+    await copyResult();
+    return;
+  }
+  if ($('url').value.trim()) {
+    renderLinks();
+    if (flow.links.length) {
+      await extractContent({copyOnNextClick: true});
+      return;
+    }
+  }
+  extractMessage('剪贴板里没有新的可用链接，请先复制知乎、YouTube 或 B站链接。', 'warning');
+  $('url').focus();
 }
 
 function fallbackCopy(text) {
@@ -890,8 +1246,12 @@ function isInteractive(element) {
 
 $('extract-form').addEventListener('submit', event => { event.preventDefault(); extractContent(); });
 $('pasteBtn').addEventListener('click', () => fromClipboard({extractImmediately: false}));
-$('oneClick').addEventListener('click', () => flow.phase === 'ready' && currentResult ? copyResult() : fromClipboard());
+$('oneClick').addEventListener('click', oneClickAction);
 $('copy').addEventListener('click', copyResult);
+$('refresh-result').addEventListener('click', () => {
+  if (flow.busy || flow.reading || flow.copying || !currentResult) return;
+  extractContent({forceRefresh: true});
+});
 $('cancel-extract').addEventListener('click', () => cancelExtraction());
 $('cancel-copy').addEventListener('click', () => { disarmCopy(); $('status').textContent = '正文已就绪'; });
 $('reset').addEventListener('click', () => resetExtraction());
@@ -948,6 +1308,7 @@ try {
   if (restored) { $('url').value = restored; renderLinks(); }
   sessionStorage.removeItem('routing-input');
 } catch {}
+renderHistory();
 controls();
 showAccount('platform');
 
@@ -956,6 +1317,36 @@ showAccount('platform');
 // https://github.com/jiuhunwl/short_videos
 let videoResult = null;
 let videoUsingProxy = false;
+let fetchDirectLinkBusy = false;
+
+// Lazy direct link for Bilibili transcription results: the task
+// result carries no CDN link (links expire, and the subtitle path
+// never fetches playurl), so resolve one on demand through the
+// existing parse endpoint and reuse the video panel.
+$('fetch-direct-link').addEventListener('click', async () => {
+  if (!currentResult?.url || fetchDirectLinkBusy) return;
+  fetchDirectLinkBusy = true;
+  $('fetch-direct-link').disabled = true;
+  $('video-result').hidden = true;
+  $('video-panel').hidden = false;
+  $('video-message').textContent = '正在解析直链…';
+  try {
+    const data = await api('/api/video/parse', {text: currentResult.url});
+    videoResult = data;
+    if (data.play_url) {
+      renderVideoResult(data);
+    } else {
+      $('video-result').hidden = true;
+      $('video-message').textContent = '该视频已有字幕，解析未返回播放直链。';
+    }
+  } catch (error) {
+    $('video-result').hidden = true;
+    $('video-message').textContent = error.message;
+  } finally {
+    fetchDirectLinkBusy = false;
+    $('fetch-direct-link').disabled = false;
+  }
+});
 
 function videoStreamUrl(data, download) {
   const params = new URLSearchParams({u: data.play_url, ref: data.referer,

@@ -25,8 +25,43 @@ else:
     from video_parse import bili_cookie_probe, open_download, parse_video, safe_filename
     import yt_text
 
+# --- hwd backend (switchable execution layer; shoc-local is default) ---
+# The hwd backend is an ADDITIONAL copy of this app running on hwd.
+# It is enabled iff the shared-secret file exists. Deleting the file
+# disables hwd (frontend falls back to shoc-local). The secret lives
+# in .runtime/ (gitignored, not synced, never in the repo).
+try:
+    if __package__:
+        from .hwd_token import mint_token as _mint_hwd_token
+    else:
+        from hwd_token import mint_token as _mint_hwd_token
+except ImportError:
+    _mint_hwd_token = None
+
+
+def _hwd_config():
+    """Return (enabled, base_url, secret) for the hwd backend."""
+    try:
+        secret = (Path(__file__).parent / '.runtime' / 'hwd-shared-secret').read_text().strip()
+    except OSError:
+        return False, '', ''
+    if len(secret) < 32 or _mint_hwd_token is None:
+        return False, '', ''
+    base = os.environ.get('ZHIHU_HWD_BASE', 'https://139.9.100.221/zhihu').rstrip('/')
+    return True, base, secret
+
+
 YOUTUBE_HOSTS = {'youtube.com', 'www.youtube.com', 'm.youtube.com',
                  'youtu.be', 'www.youtu.be', 'music.youtube.com'}
+
+# Bilibili hosts taking the same built-in pipeline (subtitle-first /
+# ASR-fallback). The set lives in yt_text, which derives the task
+# platform from it; this alias keeps the dispatch condition readable.
+BILIBILI_HOSTS = yt_text.BILIBILI_HOSTS
+
+# Douyin hosts taking the same pipeline (subtitle-first, then audio
+# download + ffmpeg extract + Mac ASR). Same aliasing as Bilibili.
+DOUYIN_HOSTS = yt_text.DOUYIN_HOSTS
 
 MAX_REQUEST_BYTES = 16 * 1024
 DEFAULT_BILI_TEST_URL = 'https://www.bilibili.com/video/BV1VeHQ6tEaS/'
@@ -78,6 +113,20 @@ def create_app(*, extract_fn=None, max_concurrency=None,
             stats = {}
             doc = extract(url, cookie=cookies.current_cookie(), _stats=stats, **options)
             extract_stats.data = stats
+            # Auto-renew: if Zhihu rotated the cookie in its response,
+            # persist the new value so the next request uses it.
+            updated = stats.get('updated_cookie')
+            if updated:
+                try:
+                    if cookies.renew(updated):
+                        logging.getLogger(__name__).info(
+                            'Zhihu cookie renewed via Set-Cookie (renew_count=%s)',
+                            cookies.status().get('renew_count'))
+                except Exception:
+                    # Renewal is best-effort; a failed write must not
+                    # break the extract that just succeeded.
+                    logging.getLogger(__name__).exception(
+                        'Failed to persist renewed Zhihu cookie')
             return doc
     count = int(os.environ.get('MAX_CONCURRENCY', '2')) if max_concurrency is None else max_concurrency
     if not isinstance(count, int) or not 1 <= count <= 16:
@@ -151,7 +200,7 @@ def create_app(*, extract_fn=None, max_concurrency=None,
     def application(environ, start_response):
         path, method = environ.get('PATH_INFO', ''), environ.get('REQUEST_METHOD', 'GET')
         if path in {'/health', '/api/health'} and method == 'GET':
-            return response(start_response, 200, {'ok': True, 'service': 'zhihu-core', 'version': '1.5.1'})
+            return response(start_response, 200, {'ok': True, 'service': 'zhihu-core', 'version': '1.5.2'})
         if path in assets and method == 'GET':
             if path == '/':
                 origins = []
@@ -162,7 +211,14 @@ def create_app(*, extract_fn=None, max_concurrency=None,
                 body, content_type = assets[path]
                 body = body.replace(b'<meta name="routing-origins" content="[]">',
                     ('<meta name="routing-origins" content="' + escape(json.dumps(origins), quote=True) + '">').encode())
-                return raw_response(start_response, 200, body, content_type, connect_origins=origins)
+                csp_origins = list(origins)
+                _hwd_on, _hwd_base, _ = _hwd_config()
+                if _hwd_on and _hwd_base:
+                    _o = urlsplit(_hwd_base)
+                    _hwd_origin = _o.scheme + '://' + _o.netloc
+                    if _hwd_origin not in csp_origins:
+                        csp_origins.append(_hwd_origin)
+                return raw_response(start_response, 200, body, content_type, connect_origins=csp_origins)
             return raw_response(start_response, 200, *assets[path])
         methods = {'/api/extract': ('POST',), '/api/video/parse': ('POST',),
                    '/api/session': ('GET',), '/api/cookie': ('GET', 'POST'),
@@ -174,7 +230,8 @@ def create_app(*, extract_fn=None, max_concurrency=None,
                    '/api/mac-code': ('GET', 'POST'),
                    '/api/mac-code/remove': ('POST',),
                    '/api/youtube-cookie': ('GET', 'POST'),
-                   '/api/youtube-cookie/remove': ('POST',)}
+                   '/api/youtube-cookie/remove': ('POST',),
+                   '/api/hwd-token': ('GET',)}
         if path == '/api/video/stream' and method == 'GET':
             query = parse_qs(environ.get('QUERY_STRING', ''))
             try:
@@ -217,6 +274,12 @@ def create_app(*, extract_fn=None, max_concurrency=None,
                             [('Allow', ', '.join(methods[path]))])
         if method == 'POST' and not same_origin(environ):
             return error(start_response, 403, '不允许跨站请求。', 'forbidden_origin')
+        if path == '/api/hwd-token':
+            enabled, base, secret = _hwd_config()
+            if not enabled:
+                return response(start_response, 200, {'ok': False, 'error': 'hwd 未启用。', 'code': 'hwd_disabled'})
+            token, exp = _mint_hwd_token(secret)
+            return response(start_response, 200, {'ok': True, 'token': token, 'expires_at': exp, 'base_url': base})
         if path == '/api/session':
             # Identity verification lives at the platform layer (the App
             # Hub gate in front of /web/<slug>/). This app performs no
@@ -433,17 +496,17 @@ def create_app(*, extract_fn=None, max_concurrency=None,
             return error(start_response, exc.status, str(exc), exc.code)
         except (ValueError, UnicodeError, RecursionError):
             return error(start_response, 400, '请求参数无效，请检查 url、format 和 keep_images。', 'invalid_request')
-        # YouTube links with no configured routing rule take the built-in
-        # subtitle-first / ASR-fallback pipeline (yt_text). It runs
-        # asynchronously: this request only creates the task, and the
-        # page polls /api/yt-task/<id> for progress and the result.
-        # Configured rules (browser or server transport) keep their
-        # existing behavior via the router below.
+        # YouTube, Bilibili and Douyin links with no configured routing
+        # rule take the built-in subtitle-first / ASR-fallback pipeline
+        # (yt_text). It runs asynchronously: this request only creates
+        # the task, and the page polls /api/yt-task/<id> for progress
+        # and the result. Configured rules (browser or server
+        # transport) keep their existing behavior via the router below.
         try:
             _host = (urlsplit(url.strip()).hostname or '').lower().rstrip('.')
         except ValueError:
             _host = ''
-        if _host in YOUTUBE_HOSTS:
+        if _host in YOUTUBE_HOSTS or _host in BILIBILI_HOSTS or _host in DOUYIN_HOSTS:
             try:
                 _routes = settings.read().get('routes', [])
             except Exception:
