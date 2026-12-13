@@ -15,6 +15,7 @@ def db():
     c = sqlite3.connect(DB)
     c.execute('CREATE TABLE IF NOT EXISTS snapshots(host TEXT PRIMARY KEY, ts INTEGER, payload TEXT)')
     c.execute('CREATE TABLE IF NOT EXISTS hourly(host TEXT, hour TEXT, failed INTEGER, PRIMARY KEY(host,hour))')
+    c.execute('CREATE TABLE IF NOT EXISTS web_hourly(host TEXT, hour TEXT, suspects INTEGER, PRIMARY KEY(host,hour))')
     c.execute('CREATE TABLE IF NOT EXISTS blocklist(ip TEXT PRIMARY KEY, first_seen INTEGER, last_seen INTEGER, total_count INTEGER, hosts TEXT, expires_at INTEGER)')
     return c
 
@@ -56,8 +57,8 @@ let D=null,sel=null,view='trend',win='24h',uni=false;
 const fmt=n=>(n??0).toLocaleString('zh-CN');
 function esc(s){return String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
 function spark(h){const m=Math.max(...h,1);return '<div class=spark>'+h.map(v=>'<i style="height:'+Math.max(8,v/m*100)+'%"></i>').join('')+'</div>'}
-function buckets(h){
- const ser={};(h.series||[]).forEach(([k,v])=>ser[k]=v);
+function buckets(h,key){
+ const ser={};(h[key||'series']||[]).forEach(([k,v])=>ser[k]=v);
  const nowCst=new Date((D.now+8*3600)*1000);
  if(win==='7d'||win==='30d'){
   const n=win==='7d'?7:30,out=[];
@@ -86,12 +87,12 @@ function auditBars(h){
  return hbars(Object.entries(days),'#22c55e')
   +'<div class=small>样本为 collect 保留的最近成功登录（非全量），按日计数，窗口外不计</div>';
 }
-function chart(h){
- const bk=buckets(h), cur=bk.map(b=>b[1]);
+function chart(h,web){
+ const bk=buckets(h,web?'web_series':undefined), cur=bk.map(b=>b[1]);
  const daily=(win==='7d'||win==='30d');
  let m=Math.max(...cur,1);
  if(win==='24h'){const base=h.baseline24||[];bk.forEach(b=>{m=Math.max(m,base[b[2]]||0)})}
- if(uni){m=Math.max(...D.hosts.flatMap(x=>buckets(x).map(b=>b[1])),1)}
+ if(uni&&!web){m=Math.max(...D.hosts.flatMap(x=>buckets(x).map(b=>b[1])),1)}
  const W=720,H=190,B=22,L=46,bw=(W-L)/bk.length;
  let bars='',line='',grid='';
  [0,0.5,1].forEach(f=>{const y=H-B-f*(H-B-8);
@@ -99,17 +100,18 @@ function chart(h){
    +'<text x="'+(L-4)+'" y="'+(y+3)+'" text-anchor="end">'+fmt(Math.round(m*f))+'</text>'});
  cur.forEach((v,i)=>{const bh=v/m*(H-B-8);const hl=(win==='1h'&&i===bk.length-1);
   const gap=daily?(bk[i][3]<12&&i<bk.length-1):bk[i][3]===0;
-  bars+='<rect x="'+(L+i*bw+2)+'" y="'+(H-B-bh)+'" width="'+Math.max(bw-4,1)+'" height="'+Math.max(bh,gap?3:0)+'" fill="'+(gap?'#888':hl?'#ef4444':'#3b82f6')+'" opacity="'+(gap?.35:.75)+'"><title>'+bk[i][0]+(gap?' 数据缺口（未采集）':' '+v)+'</title></rect>'});
+  bars+='<rect x="'+(L+i*bw+2)+'" y="'+(H-B-bh)+'" width="'+Math.max(bw-4,1)+'" height="'+Math.max(bh,gap?3:0)+'" fill="'+(gap?'#888':hl?'#ef4444':web?'#f97316':'#3b82f6')+'" opacity="'+(gap?.35:.75)+'"><title>'+bk[i][0]+(gap?' 数据缺口（未采集）':' '+v)+'</title></rect>'});
  if(win==='24h'){const base=h.baseline24||Array(24).fill(0);
   bk.forEach((b,i)=>{line+=(i?'L':'M')+(L+i*bw+bw/2)+' '+(H-B-(base[b[2]]||0)/m*(H-B-8))+' '})}
  let labels='';const step=Math.max(1,Math.ceil(bk.length/8));
  for(let i=0;i<bk.length;i+=step){labels+='<text x="'+(L+i*bw+2)+'" y="'+(H-6)+'">'+bk[i][0]+'</text>'}
- const cap=(win==='1h'?'柱：近6小时 · 红柱为当前小时（'+fmt(h.windows['1h'])+' 次）'
+ const WINS=web?(h.web_windows||{}):h.windows;
+ const cap=(win==='1h'?'柱：近6小时 · 红柱为当前小时（'+fmt(WINS['1h'])+' 次）'
   :win==='24h'?'柱：近24h（按时钟小时） · 黄虚线：近30日同时段均值'
   :'柱：近'+(win==='7d'?'7天':'30天')+'按日汇总，灰柱为采集缺口')
   +' · 纵轴峰值 '+fmt(m)+(daily?'/日':'/时')
   +' · '+(uni?'全局刻度（三台同尺）':'独立刻度（本机本周期）')
-  +(win==='30d'?' · 12-01 前为密码失败口径、后为扩展信号，跨期不可直接比':'');
+  +(web?' · Web 扫描可疑路径计数，序列起始 '+(h.web_series_start||'—')+'（原始日志回填）':(win==='30d'?' · 12-01 前为密码失败口径、后为扩展信号，跨期不可直接比':''));
  return '<svg viewBox="0 0 '+W+' '+H+'" style="width:100%">'+grid+bars+(line?'<path d="'+line+'" fill="none" stroke="#eab308" stroke-width="2" stroke-dasharray="5 3"/>':'')+labels+'</svg><div class=small>'+cap+'</div>';
 }
 function tbl(rows,pathCol){return '<table>'+rows.map(r=>'<tr>'+r.map((c,i)=>'<td class="mono'+(i===pathCol?' path':'')+'" title="'+esc(c)+'">'+esc(c)+'</td>').join('')+'</tr>').join('')+'</table>'}
@@ -149,9 +151,12 @@ function render(){
  if(view==='trend'){body=chart(h)+'<h3>窗口汇总（环比为较上个等长周期）</h3><div class=kpi>'+['1h','24h','7d','30d'].map(w=>{const dd=(h.deltas||{})[w];return '<span'+(w===win?' style="color:var(--ac)"':'')+'>'+w.toUpperCase()+'<br><b>'+fmt(h.windows[w])+'</b><br><span class=small>'+((dd===null||dd===undefined)?'无对比数据':(dd>0?'▲'+dd+'%':'▼'+Math.abs(dd)+'%'))+'</span></span>'}).join('')+'</div>'}
  if(view==='ssh'){const r=s.recent||{};const wt=win==='24h'?['近24h攻击来源 Top',(r['24h']||{}).top_ips]:win==='7d'?['近7天攻击来源 Top',(r['7d']||{}).top_ips]:['攻击来源 Top（'+win.toUpperCase()+' 无窗口明细，显示历史累计）',s.top_ips];body=chart(h)+'<h3>'+wt[0]+'</h3>'+tbl(matchQ((wt[1]||[]).slice(0,10)))+'<h3>近7天攻击来源 Top</h3>'+tbl(matchQ(((r['7d']||{}).top_ips||[]).slice(0,10)))+'<h3>历史累计攻击来源 Top</h3>'+tbl(matchQ((s.top_ips||[]).slice(0,10)))+'<h3>被试用户名（历史累计）</h3>'+tbl(matchQ((s.top_users||[]).slice(0,10)));
   const hp=h.honeypot;if(hp){body+='<h3>蜜罐捕获</h3><div class=kpi><span>登录尝试<br><b>'+fmt(hp.attempts)+'</b></span><span>来源IP<br><b>'+fmt(hp.uniq_ip)+'</b></span></div><h3>Top 密码</h3>'+tbl(matchQ((hp.top_passwords||[]).slice(0,8)))+'<h3>Top 命令</h3>'+tbl(matchQ((hp.top_commands||[]).slice(0,8)))}}
- if(view==='web'){body='<h3>扫描路径 Top（前缀聚类）</h3>'+hbars(cluster(w.top_paths).slice(0,10),'#f97316')
+ if(view==='web'){const ww=h.web_windows||{},wd=h.web_deltas||{};
+  body=chart(h,true)
+  +'<div class=kpi>'+['1h','24h','7d','30d'].map(x=>{const dd=wd[x];return '<span'+(x===win?' style="color:var(--ac)"':'')+'>'+x.toUpperCase()+'可疑<br><b>'+fmt(ww[x])+'</b><br><span class=small>'+((dd===null||dd===undefined)?'无对比数据':(dd>0?'▲'+dd+'%':'▼'+Math.abs(dd)+'%'))+'</span></span>'}).join('')+'</div>'
+  +'<p class=small>Web 小时序列起始 '+(h.web_series_start||'—')+'（CST，原始访问日志回填，灰柱为无日志覆盖）；累计总请求 '+fmt(w.total)+'，路径/状态为保留日志累计快照。</p>'
+  +'<h3>扫描路径 Top（前缀聚类）</h3>'+hbars(cluster(w.top_paths).slice(0,10),'#f97316')
   +'<h3>响应状态分布</h3>'+hbars((w.status||[]).slice(0,8),'#a855f7')
-  +'<p class=small>Web 为累计快照（总请求 '+fmt(w.total)+'），collect 未采集 Web 小时序列，周期切换不改变此图；趋势见 SSH/趋势分类。</p>'
   +'<h3>扫描路径（前缀聚类）</h3>'+tbl(matchQ(cluster(w.top_paths).slice(0,12)),0)+'<h3>原始路径 Top</h3>'+tbl(matchQ((w.top_paths||[]).slice(0,10)),0)}
  if(view==='audit'){body='<h3>成功登录按日（'+win.toUpperCase()+' 窗口）</h3>'+auditBars(h)+'<h3>最近成功登录</h3>'+tbl(matchQ((s.accepted||[]).slice(0,10).map(a=>[a.time,a.method,a.user,a.ip])))}
  if(view==='kb'){body='<h3>三台 '+win.toUpperCase()+' 窗口 SSH 尝试速览</h3>'+hbars(D.hosts.map(x=>[x.host,x.windows[win]]))
@@ -1210,6 +1215,8 @@ def app(environ, start_response):
         c.execute('INSERT OR REPLACE INTO snapshots VALUES(?,?,?)', (host, int(time.time()), json.dumps(payload, ensure_ascii=False)))
         for hour, cnt in (payload.get('ssh',{}).get('hourly_series') or {}).items():
             c.execute('INSERT OR REPLACE INTO hourly VALUES(?,?,?)', (host, str(hour)[:16], int(cnt)))
+        for hour, cnt in (payload.get('web',{}).get('hourly_series') or {}).items():
+            c.execute('INSERT OR REPLACE INTO web_hourly VALUES(?,?,?)', (host, str(hour)[:16], int(cnt)))
         c.commit(); c.close()
         return send(json.dumps({'ok':True}))
     if path.endswith('/api/summary'):
@@ -1258,6 +1265,27 @@ def app(environ, start_response):
                 else:
                     h['deltas'][wname] = None
             h['delta24'] = h['deltas']['24h']
+            wrows = c.execute('SELECT hour,suspects FROM web_hourly WHERE host=? ORDER BY hour', (host,)).fetchall()
+            wseries = [(r[0], r[1]) for r in wrows]
+            h['web_series'] = wseries[-24*30:]
+            h['web_series_start'] = wseries[0][0] if wseries else None
+            def wwsum(hours):
+                cut = hkey(now_cst - timedelta(hours=hours))
+                return sum(cnt for hr, cnt in wseries if hr > cut)
+            h['web_windows'] = {'1h': wwsum(1), '24h': wwsum(24), '7d': wwsum(168), '30d': wwsum(720)}
+            def wwrange(end_off, hours):
+                hi = hkey(now_cst - timedelta(hours=end_off))
+                lo = hkey(now_cst - timedelta(hours=end_off + hours))
+                vals = [cnt for hr, cnt in wseries if lo < hr <= hi]
+                return sum(vals), len(vals)
+            h['web_deltas'] = {}
+            for wname, wh in (('1h', 1), ('24h', 24), ('7d', 168), ('30d', 720)):
+                cur, cur_n = wwrange(0, wh)
+                prev, prev_n = wwrange(wh, wh)
+                if prev > 0 and prev_n >= wh * 0.85 and cur_n >= wh * 0.85:
+                    h['web_deltas'][wname] = round((cur - prev) / prev * 100)
+                else:
+                    h['web_deltas'][wname] = None
             hosts.append(h)
         ip_hosts = {}
         for h in hosts:

@@ -1,4 +1,7 @@
-# logwatch overview collector (streaming version, 2026-12-11; signal fix 2026-12-12)
+# logwatch overview collector (streaming version, 2026-12-11; signal fix 2026-12-12;
+# web hourly series 2026-12-13: suspicious-path counts per CST hour from
+# nginx access logs + caddy JSON access log, trailing 30d, backfilled from
+# retained raw logs; series_start = earliest retained web log hour)
 # Was: read whole /var/log/auth.log* + nginx logs into one string, splitlines(),
 # kept every failed-login line as a tuple -> ~500MB anon RSS, OOM-killed
 # repeatedly (2026-12-10 20:18, 2026-12-11 06:45/07:17/07:32/07:45 UTC).
@@ -112,14 +115,89 @@ status = collections.Counter()
 total = 0
 PATH_RE = re.compile(r'"\w+ ([^ ]+) [^"]*" (\d{3})')
 SUS_RE = re.compile(r'(\.env|wp-|phpmyadmin|xmlrpc|\.git|admin|login|shell|config|\.php)', re.I)
+NGINX_TS_RE = re.compile(r'\[(\d{2}/[A-Za-z]{3}/\d{4}:\d{2}:\d{2}:\d{2}) ([+-]\d{4})\]')
+ISO_TS_RE = re.compile(r'\[(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[+-]\d{2}:\d{2}|Z)?)\]')
+web_series = collections.Counter()
+web_spans = []
+_file_first = None
+_file_last = None
+web_first = None
+web_cut = now - timedelta(days=31)
+def web_hit(t, path, code):
+    global total, web_first, _file_first, _file_last
+    total += 1
+    if code:
+        status[str(code)] += 1
+    if t is not None and (web_first is None or t < web_first):
+        web_first = t
+    if t is not None:
+        if _file_first is None or t < _file_first:
+            _file_first = t
+        if _file_last is None or t > _file_last:
+            _file_last = t
+    if path and SUS_RE.search(path):
+        paths[path[:80]] += 1
+        if t is not None and t >= web_cut:
+            web_series[t.strftime('%Y-%m-%dT%H')] += 1
 for p in glob.glob('/var/log/nginx/*access*.log*'):
     for line in iter_lines(p):
-        total += 1
         m = PATH_RE.search(line)
-        if m:
-            status[m.group(2)] += 1
-            if SUS_RE.search(m.group(1)):
-                paths[m.group(1)[:80]] += 1
+        if not m:
+            total += 1
+            continue
+        t = None
+        tm = NGINX_TS_RE.search(line)
+        if tm:
+            try:
+                t = datetime.strptime(tm.group(1) + ' ' + tm.group(2), '%d/%b/%Y:%H:%M:%S %z').astimezone(CST)
+            except Exception:
+                t = None
+        else:
+            tm = ISO_TS_RE.search(line)
+            if tm:
+                try:
+                    t = datetime.fromisoformat(tm.group(1).replace('Z', '+00:00')).astimezone(CST)
+                except Exception:
+                    t = None
+        web_hit(t, m.group(1), m.group(2))
+    if _file_first is not None:
+        web_spans.append((_file_first, _file_last))
+    _file_first = _file_last = None
+for p in glob.glob('/var/log/caddy/access*.log*'):
+    for line in iter_lines(p):
+        try:
+            ev = json.loads(line)
+            t = datetime.fromtimestamp(float(ev['ts']), CST)
+            uri = (ev.get('request') or {}).get('uri', '')
+            web_hit(t, uri, ev.get('status'))
+        except Exception:
+            continue
+    if _file_first is not None:
+        web_spans.append((_file_first, _file_last))
+    _file_first = _file_last = None
+web_covered = set()
+for _a, _b in web_spans:
+    _cur = _a.replace(minute=0, second=0, microsecond=0)
+    _end = _b.replace(minute=0, second=0, microsecond=0)
+    while _cur <= _end:
+        if _cur >= web_cut:
+            web_covered.add(_cur.strftime('%Y-%m-%dT%H'))
+        _cur += timedelta(hours=1)
+# trailing 30d hourly; only hours with retained-log coverage are emitted
+# (covered hour with no suspects = 0, uncovered hour = gap, not zero)
+web_hourly_series = {}
+if web_first is not None:
+    start = max(web_first.replace(minute=0, second=0, microsecond=0), base - timedelta(hours=719))
+    cur = start
+    while cur <= base:
+        k = cur.strftime('%Y-%m-%dT%H')
+        if k in web_covered:
+            web_hourly_series[k] = web_series.get(k, 0)
+        cur += timedelta(hours=1)
+web_series_start = min(web_hourly_series) if web_hourly_series else None
+def web_wsum(hours):
+    cut = (now - timedelta(hours=hours)).strftime('%Y-%m-%dT%H')
+    return sum(v for k, v in web_series.items() if k > cut)
 
 hp_users = collections.Counter()
 hp_pass = collections.Counter()
@@ -164,7 +242,9 @@ payload = {
    },
    'accepted': list(acc)[::-1],
  },
- 'web': {'total': total, 'status': status.most_common(5), 'top_paths': paths.most_common(8)},
+ 'web': {'total': total, 'status': status.most_common(5), 'top_paths': paths.most_common(8),
+         'hourly_series': web_hourly_series, 'series_start': web_series_start,
+         'recent': {'24h': web_wsum(24), '7d': web_wsum(168)}},
  'honeypot': {'attempts': hp_attempts, 'uniq_ip': len(hp_ips), 'top_usernames': hp_users.most_common(10), 'top_passwords': hp_pass.most_common(10), 'top_commands': hp_cmds.most_common(10)},
 }
 req = urllib.request.Request(URL, data=json.dumps(payload).encode(), headers={'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json'})
