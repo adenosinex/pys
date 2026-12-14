@@ -5,7 +5,7 @@
   dehydrate_check.py 稿.md [--source 原文.txt] [--source-chars N]
                      [--anchors 锚点1,锚点2] [--json]
 退出码: 0=通过(可有警告) 1=有错误 2=用法错误。
-也可被 bookcompanion app.py import: check_text(text, source_text=None,
+也可被 bookai app.py import: check_text(text, source_text=None,
 source_chars=None, anchors=None) -> {"errors":[...],"warnings":[...],"stats":{...}}
 """
 import argparse, json, re, sys

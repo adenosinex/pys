@@ -9,7 +9,7 @@
 - companion 伴读: 现存版本为伴读 (导读+伴读+扩展) 且无精简版。
 - pdf_only 仅PDF: 无任何版本/模块, 只在 pdfview 留原文。当前全库为 0。
 双版书 (精简+伴读并存) 主分类记 distill, also_kinds 记 companion。
-用法: DATA_DIR=/srv/apphub/data/projects/bookcompanion classify_books.py
+用法: DATA_DIR=/srv/apphub/data/projects/bookai classify_books.py
 """
 import collections, json, os
 from datetime import datetime, timezone, timedelta
@@ -91,7 +91,7 @@ def classify(data_dir):
 
 
 if __name__ == "__main__":
-    data_dir = os.environ.get("DATA_DIR", "/srv/apphub/data/projects/bookcompanion")
+    data_dir = os.environ.get("DATA_DIR", "/srv/apphub/data/projects/bookai")
     out = classify(data_dir)
     p = Path(data_dir) / "classification.json"
     tmp = p.with_suffix(".json.tmp")
