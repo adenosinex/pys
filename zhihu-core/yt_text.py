@@ -1963,6 +1963,49 @@ def _douyin_audio_download(task, folder):
     return audio_path
 
 
+
+def _compress_audio(task, audio):
+    """Shrink large audio to Opus 32k mono before the Mac upload.
+
+    The shoc/debi -> Mac (China Mobile IPv6) bulk path is very slow;
+    speech at 32k Opus is plenty for ASR and cuts a 25 MB m4a to
+    roughly 5 MB. Failure keeps the original file.
+    """
+    try:
+        size = audio.stat().st_size
+    except OSError:
+        return audio
+    if size <= 8 * 1024 * 1024 or audio.suffix == ".ogg":
+        return audio
+    out = audio.with_name("audio.ogg")
+    _set_stage(task, "download", "正在压缩音频…")
+    try:
+        proc = subprocess.run(
+            [_ffmpeg_path(), "-y", "-i", str(audio), "-vn",
+             "-ac", "1", "-ar", "16000", "-c:a", "libopus",
+             "-b:a", "32k", str(out)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            timeout=600)
+    except (OSError, subprocess.TimeoutExpired):
+        proc = None
+    if proc is None or proc.returncode != 0 or not out.exists() \
+            or out.stat().st_size <= 0 \
+            or out.stat().st_size >= size:
+        try:
+            out.unlink()
+        except OSError:
+            pass
+        return audio
+    try:
+        audio.unlink()
+    except OSError:
+        pass
+    task["_audio_name"] = out.name
+    task["_audio_size"] = out.stat().st_size
+    _save(task)
+    return out
+
+
 def _audio_path(task):
     folder = _root() / "tmp" / task["id"]
     folder.mkdir(parents=True, exist_ok=True)
@@ -1984,6 +2027,7 @@ def _audio_path(task):
             warn = "" if mac_asr_token_configured() else "（注意：Mac 转写订阅 token 未配置）"
             _set_stage(task, "download", "正在准备下载音频…" + warn)
             audio = _ytaudio_download(task, folder)
+    audio = _compress_audio(task, audio)
     if platform == "bilibili":
         if not mac_asr_token_configured():
             raise TaskFail(

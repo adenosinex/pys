@@ -970,6 +970,12 @@ def _process_scan(items, store, force, recent_extra, concurrency):
               "cache_skipped": 0, "prefix_skipped": 0}
 
     def _check(item):
+        if item.get("handling_tier") == "personal":
+            # 一档个人数据不进通用 AI 批处理（不喂外部模型）
+            return {"id": item["id"], "title": str(item.get("title") or ""),
+                    "summary": ("skip", "一档个人数据，跳过 AI 处理"),
+                    "classify": ("skip", "一档个人数据"),
+                    "target": False, "error": False}
         _, content = _read_doc(item["id"])
         if not content:
             return {"id": item["id"], "title": str(item.get("title") or ""),

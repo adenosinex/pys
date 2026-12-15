@@ -8,6 +8,91 @@ PAGES = {
 <head>
 <link rel="icon" href="/assets/logos/docsnew">
 <script>window.API_BASE = location.pathname.replace(/\/[^/]*$/, "");</script>
+<script>
+/* docs tx domestic storage routing (2026-12-14)
+   Frontend prefers tx for daily docs, falls back to shoc on failure.
+   personal-tier docs always go to shoc (never stored on tx).
+   shoc remains authoritative; tx is a token-verified storage mirror. */
+(function () {
+  var origFetch = window.fetch.bind(window);
+  var base = (window.API_BASE || "").replace(/\/$/, "");
+  var txBase = null, txToken = "", personalIds = {};
+  var badge = null;
+  function setBadge(txt, color) {
+    if (!badge) {
+      badge = document.createElement("div");
+      badge.style.cssText = "position:fixed;left:10px;bottom:8px;z-index:9999;font-size:10px;opacity:.65;pointer-events:none";
+      document.addEventListener("DOMContentLoaded", function () { document.body.appendChild(badge); });
+      if (document.body) document.body.appendChild(badge);
+    }
+    badge.textContent = txt; badge.style.color = color;
+  }
+  function learnPersonal(data) {
+    try {
+      var docs = (data && (data.docs || data.results)) || [];
+      docs.forEach(function (d) {
+        if (d && d.handling_tier === "personal") personalIds[d.id] = 1;
+      });
+      if (data && data.meta && data.meta.handling_tier === "personal") personalIds[data.id || data.meta.id] = 1;
+    } catch (e) {}
+  }
+  function isPersonalRequest(path, opts) {
+    var m = path.match(/\/docapi\/document\/([^/?]+)/);
+    if (m && personalIds[decodeURIComponent(m[1])]) return true;
+    if (opts && typeof opts.body === "string") {
+      try {
+        var b = JSON.parse(opts.body);
+        var id = b.id || b.old_id;
+        if (id && personalIds[id]) return true;
+        if (b.content && /handling_tier:\s*personal/.test(b.content)) return true;
+      } catch (e) {}
+    }
+    return false;
+  }
+  var SHOC_ONLY = /\/docapi\/(export|import|init|ai\/|credentials|tx-config|manifest|snapshot|file)/;
+  window.fetch = function (input, opts) {
+    var url = typeof input === "string" ? input : (input && input.url) || "";
+    var idx = url.indexOf("/docapi/");
+    if (!txBase || idx < 0 || SHOC_ONLY.test(url) || url.indexOf("/original") >= 0
+        || isPersonalRequest(url, opts)) {
+      return origFetch(input, opts).then(function (r) {
+        if (idx >= 0) r.clone().json().then(learnPersonal).catch(function () {});
+        return r;
+      });
+    }
+    var path = url.slice(idx);
+    var o = Object.assign({}, opts || {});
+    o.headers = Object.assign({}, o.headers || {}, { "Authorization": "Bearer " + txToken });
+    return origFetch(txBase + path, o).then(function (r) {
+      if (r.status >= 500) throw new Error("tx " + r.status);
+      r.clone().json().then(learnPersonal).catch(function () {});
+      return r;
+    }).catch(function () {
+      txBase = null; setBadge("\u25cf shoc", "#c9a227");
+      return origFetch(input, opts);
+    });
+  };
+  function probe(bases, i) {
+    if (i >= bases.length) { setBadge("\u25cf shoc", "#c9a227"); return; }
+    var ctl = new AbortController();
+    var t = setTimeout(function () { ctl.abort(); }, 1500);
+    origFetch(bases[i] + "/health", { signal: ctl.signal,
+      headers: { "Authorization": "Bearer " + txToken } })
+      .then(function (r) {
+        clearTimeout(t);
+        if (!r.ok) throw new Error(r.status);
+        txBase = bases[i]; setBadge("\u25cf \u56fd\u5185", "#7fb069");
+      })
+      .catch(function () { clearTimeout(t); probe(bases, i + 1); });
+  }
+  origFetch(base + "/docapi/tx-config").then(function (r) { return r.json(); })
+    .then(function (cfg) {
+      txToken = cfg.token || "";
+      if (txToken && cfg.tx_bases && cfg.tx_bases.length) probe(cfg.tx_bases, 0);
+      else setBadge("\u25cf shoc", "#c9a227");
+    }).catch(function () { setBadge("\u25cf shoc", "#c9a227"); });
+})();
+</script>
     <meta charset="UTF-8">
     <meta
         name="viewport"
@@ -548,6 +633,7 @@ button:focus-visible, [role="button"]:focus-visible { outline: 2px solid #817cf5
 .mode-button.active { color:#4f46e5; background:white; box-shadow:0 2px 6px #2e346214; }
 .mode-arrow { font-size:10px; }
 .quick-create { width: 100%; margin-top: 13px; height: 37px; border-radius:9px; }
+.paste-create { width: 100%; margin-top: 8px; margin-left: 0 !important; height: 37px; border-radius:9px; }
 .create-key { margin-left:auto; color:#ffffffbd; font-size:9px; font-weight:400; }
 .document-sidebar > div:nth-child(2) { padding: 10px 9px 26px; }
 .section-label { display:flex; justify-content:space-between; align-items:center; gap:8px; margin: 16px 8px 8px; font-size:11px; font-weight:700; color:#78849b; }
@@ -772,6 +858,9 @@ button:focus-visible, [role="button"]:focus-visible { outline: 2px solid #817cf5
                 <el-button v-if="sidebarMode === 'docs'" type="primary" class="quick-create" @click="createNew">
                     <el-icon class="mr-1"><edit-pen></edit-pen></el-icon>快速记录
                     <span class="create-key">Ctrl N</span>
+                </el-button>
+                <el-button v-if="sidebarMode === 'docs'" class="paste-create" @click="pasteCreateNew">
+                    <el-icon class="mr-1"><document-copy></document-copy></el-icon>一键粘贴新建笔记
                 </el-button>
             </div>
 
@@ -2775,6 +2864,49 @@ tags:
                     'editor';
             }
         };
+        const pasteCreateNew = async () => {
+            let text = '';
+            try {
+                if (!window.isSecureContext || !navigator.clipboard || !navigator.clipboard.readText) throw new Error('clipboard unavailable');
+                text = await navigator.clipboard.readText();
+            } catch (e) {
+                try {
+                    const r = await ElementPlus.ElMessageBox.prompt('剪贴板读取被浏览器拒绝，请在此粘贴内容（Ctrl+V）后确定', '一键粘贴新建笔记', {
+                        confirmButtonText: '新建并保存', cancelButtonText: '取消',
+                        inputType: 'textarea', inputPlaceholder: '在此粘贴…',
+                        customClass: 'paste-create-box'
+                    });
+                    text = r.value || '';
+                } catch (e2) { return; }
+            }
+            text = (text || '').trim();
+            if (!text) { ElementPlus.ElMessage.warning('剪贴板为空，未新建'); return; }
+            if (activeDocId.value || dirty.value) {
+                const success = await flushCurrentDocument();
+                if (!success) { ElementPlus.ElMessage.error('当前文章保存失败，无法创建新文章'); return; }
+            }
+            const timestamp = Date.now();
+            const title = `随记_${timestamp}`;
+            const id = `note_${timestamp}`;
+            const yamlTitle = "'" + title.replace(/'/g, "''") + "'";
+            const content = `---\ntitle: ${yamlTitle}\ntags:\n  - 笔记\n---\n\n${text}\n`;
+            try {
+                const response = await fetch(API_BASE + '/docapi/document/save', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ id, content, created_time: Math.floor(timestamp / 1000) })
+                });
+                if (!response.ok) throw new Error('HTTP ' + response.status);
+                const data = await response.json().catch(() => ({}));
+                if (data.meta) syncDocumentMetaToList(data.meta);
+                ElementPlus.ElMessage.success('已新建并保存：' + title);
+                sidebarMode.value = 'docs';
+                await loadDocument(id);
+                if (isMobile.value) mobileView.value = 'editor';
+            } catch (e) {
+                console.error('粘贴新建失败:', e);
+                ElementPlus.ElMessage.error('新建保存失败：' + e.message);
+            }
+        };
         const docUrl = id => window.location.pathname + "?doc=" + encodeURIComponent(id);
         const viewOriginal = async () => {
             originalText.value = '加载中…';
@@ -3324,6 +3456,7 @@ tags:
             getDocPreview,
             highlightText,
             createNew,
+            pasteCreateNew,
             loadDocument, docUrl, viewOriginal, originalModal, originalText,
             loadDocumentFromTimeline,
             manualSave,
@@ -3413,6 +3546,91 @@ app.mount('#app');
     <title>文档时间线 · 个人知识笔记</title>
 
     <script>window.API_BASE = location.pathname.replace(/\/[^/]*$/, "");</script>
+<script>
+/* docs tx domestic storage routing (2026-12-14)
+   Frontend prefers tx for daily docs, falls back to shoc on failure.
+   personal-tier docs always go to shoc (never stored on tx).
+   shoc remains authoritative; tx is a token-verified storage mirror. */
+(function () {
+  var origFetch = window.fetch.bind(window);
+  var base = (window.API_BASE || "").replace(/\/$/, "");
+  var txBase = null, txToken = "", personalIds = {};
+  var badge = null;
+  function setBadge(txt, color) {
+    if (!badge) {
+      badge = document.createElement("div");
+      badge.style.cssText = "position:fixed;left:10px;bottom:8px;z-index:9999;font-size:10px;opacity:.65;pointer-events:none";
+      document.addEventListener("DOMContentLoaded", function () { document.body.appendChild(badge); });
+      if (document.body) document.body.appendChild(badge);
+    }
+    badge.textContent = txt; badge.style.color = color;
+  }
+  function learnPersonal(data) {
+    try {
+      var docs = (data && (data.docs || data.results)) || [];
+      docs.forEach(function (d) {
+        if (d && d.handling_tier === "personal") personalIds[d.id] = 1;
+      });
+      if (data && data.meta && data.meta.handling_tier === "personal") personalIds[data.id || data.meta.id] = 1;
+    } catch (e) {}
+  }
+  function isPersonalRequest(path, opts) {
+    var m = path.match(/\/docapi\/document\/([^/?]+)/);
+    if (m && personalIds[decodeURIComponent(m[1])]) return true;
+    if (opts && typeof opts.body === "string") {
+      try {
+        var b = JSON.parse(opts.body);
+        var id = b.id || b.old_id;
+        if (id && personalIds[id]) return true;
+        if (b.content && /handling_tier:\s*personal/.test(b.content)) return true;
+      } catch (e) {}
+    }
+    return false;
+  }
+  var SHOC_ONLY = /\/docapi\/(export|import|init|ai\/|credentials|tx-config|manifest|snapshot|file)/;
+  window.fetch = function (input, opts) {
+    var url = typeof input === "string" ? input : (input && input.url) || "";
+    var idx = url.indexOf("/docapi/");
+    if (!txBase || idx < 0 || SHOC_ONLY.test(url) || url.indexOf("/original") >= 0
+        || isPersonalRequest(url, opts)) {
+      return origFetch(input, opts).then(function (r) {
+        if (idx >= 0) r.clone().json().then(learnPersonal).catch(function () {});
+        return r;
+      });
+    }
+    var path = url.slice(idx);
+    var o = Object.assign({}, opts || {});
+    o.headers = Object.assign({}, o.headers || {}, { "Authorization": "Bearer " + txToken });
+    return origFetch(txBase + path, o).then(function (r) {
+      if (r.status >= 500) throw new Error("tx " + r.status);
+      r.clone().json().then(learnPersonal).catch(function () {});
+      return r;
+    }).catch(function () {
+      txBase = null; setBadge("\u25cf shoc", "#c9a227");
+      return origFetch(input, opts);
+    });
+  };
+  function probe(bases, i) {
+    if (i >= bases.length) { setBadge("\u25cf shoc", "#c9a227"); return; }
+    var ctl = new AbortController();
+    var t = setTimeout(function () { ctl.abort(); }, 1500);
+    origFetch(bases[i] + "/health", { signal: ctl.signal,
+      headers: { "Authorization": "Bearer " + txToken } })
+      .then(function (r) {
+        clearTimeout(t);
+        if (!r.ok) throw new Error(r.status);
+        txBase = bases[i]; setBadge("\u25cf \u56fd\u5185", "#7fb069");
+      })
+      .catch(function () { clearTimeout(t); probe(bases, i + 1); });
+  }
+  origFetch(base + "/docapi/tx-config").then(function (r) { return r.json(); })
+    .then(function (cfg) {
+      txToken = cfg.token || "";
+      if (txToken && cfg.tx_bases && cfg.tx_bases.length) probe(cfg.tx_bases, 0);
+      else setBadge("\u25cf shoc", "#c9a227");
+    }).catch(function () { setBadge("\u25cf shoc", "#c9a227"); });
+})();
+</script>
 
     <script src="static/cdn/vue3.5.global.prod.js"></script>
     <link rel="stylesheet" href="static/cdn/element-plus2.14.3.css">

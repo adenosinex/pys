@@ -144,10 +144,86 @@ def _import_script(start_response):
     return [body]
 
 
+
+def _cn_token_ok(environ):
+    """Unified token check for the tx storage mirror (server-to-server).
+    Reached via nginx /docs-api/* -> /cn/*, bypassing the panel gate;
+    the token is the only credential, same value as vidlib cn."""
+    auth = environ.get("HTTP_AUTHORIZATION") or ""
+    if not auth.startswith("Bearer "):
+        return False
+    try:
+        creds = json.load(open("/srv/apphub/data/projects/vidlib/credentials.json"))
+    except Exception:
+        creds = {}
+    given = auth[7:].strip()
+    # Rotation grace: current + previous token accepted until the
+    # previous value is revoked (7 days after rotation).
+    return any(given == str(creds.get(k) or "") and creds.get(k)
+               for k in ("cn_token", "cn_token_prev"))
+
+def _cn_handle(environ, start_response, method, path):
+    if path == "/cn/health" and method == "GET":
+        return json_response(start_response, {"ok": True, "authority": "shoc"})
+    if not _cn_token_ok(environ):
+        return json_response(start_response, {"ok": False, "error": "unauthorized"}, 401)
+    if path == "/cn/token-refresh" and method == "GET":
+        # tx polls daily with its current token; during the rotation
+        # grace window this returns the new value so tx switches
+        # before the old one is revoked.
+        try:
+            creds = json.load(open("/srv/apphub/data/projects/vidlib/credentials.json"))
+        except Exception:
+            creds = {}
+        state = {}
+        try:
+            state = json.load(open("/srv/token-rotation/state.json"))
+        except Exception:
+            pass
+        return json_response(start_response, {
+            "ok": True, "token": str(creds.get("cn_token") or ""),
+            "prev_expires_at": state.get("prev_expires_at"),
+            "rotated_at": state.get("rotated_at")})
+    if path == "/cn/health-records.json" and method == "GET":
+        # Health sync-out for tx: checkpoint WAL first so today's row
+        # written on shoc is in the main db, then return rows by rid.
+        import sqlite3, hashlib
+        db = "/srv/apphub/data/pocketbase-health/pb_data/data.db"
+        con = sqlite3.connect(db, timeout=10)
+        con.row_factory = sqlite3.Row
+        try:
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            out = {}
+            for t in ("health_records", "health_presets", "exercise_sessions", "exercise_plans"):
+                try:
+                    out[t] = [dict(r) for r in con.execute("SELECT * FROM " + t)]
+                except Exception:
+                    out[t] = []
+            recs = out["health_records"]
+            return json_response(start_response, {
+                "ok": True, "authority": "shoc",
+                "count": len(recs),
+                "max_date": max((r.get("date") or "" for r in recs), default=""),
+                "sha256": hashlib.sha256(json.dumps(recs, sort_keys=True, default=str).encode()).hexdigest(),
+                "tables": out})
+        finally:
+            con.close()
+    args = _first_values(environ.get("QUERY_STRING", ""))
+    routes = {"/cn/manifest.json": ("/manifest", args),
+              "/cn/snapshot.json": ("/snapshot", args),
+              "/cn/file": ("/file", args)}
+    if method == "GET" and path in routes:
+        subpath, qargs = routes[path]
+        status, payload = backend.handle("GET", subpath, qargs, None)
+        return json_response(start_response, payload, status)
+    return json_response(start_response, {"ok": False, "error": "not_found"}, 404)
+
 def application(environ, start_response):
     method = environ.get("REQUEST_METHOD", "GET")
     path = environ.get("PATH_INFO", "/") or "/"
 
+    if path.startswith("/cn/"):
+        return _cn_handle(environ, start_response, method, path)
     if path == "/health" and method == "GET":
         return json_response(start_response, {"ok": True})
     if path == "/api/session" and method == "GET":

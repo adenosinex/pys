@@ -75,7 +75,31 @@ async function apiLocal(path, body, signal) {
   return data;
 }
 
+// --- Unified source routing (declarative; add ONE line per new source) ---
+// Principle: route by the source's region, not by ad-hoc conditionals.
+//   region 'cn'     -> hwd first (domestic direct), fall back to shoc-local
+//   region 'global' -> shoc-local only (unreachable/blocked from hwd;
+//                      async task failure there would never fall back)
+//   unmatched       -> hwd first, fall back to shoc-local (generic web)
+// match: tested against request path + body url/text.
+const SOURCE_ROUTES = [
+  {name: 'zhihu',    region: 'cn',     match: /zhihu\.com|\/api\/cookie(\/|$)/},
+  {name: 'bilibili', region: 'cn',     match: /bilibili\.com|b23\.tv|bili-cookie/},
+  {name: 'douyin',   region: 'cn',     match: /douyin\.com|iesdouyin\.com/},
+  {name: 'wechat',   region: 'cn',     match: /mp\.weixin\.qq\.com|weixin\.qq\.com/},
+  {name: 'youtube',  region: 'global', match: /youtube\.com|youtu\.be|yt-task|youtube-cookie/},
+  // new source example: {name: 'x', region: 'global', match: /x\.com|twitter\.com/},
+];
+function routeRegion(path, body) {
+  const text = path + ' ' + String((body && (body.url || body.text)) || '');
+  const hit = SOURCE_ROUTES.find(r => r.match.test(text));
+  return hit ? hit.region : 'cn';
+}
+
 async function api(path, body, signal) {
+  if (routeRegion(path, body) === 'global') {
+    lastApiPath = 'local'; return apiLocal(path, body, signal);
+  }
   // Prefer hwd (fast domestic); fall back to shoc-local on any failure.
   if (Date.now() < hwdCoolUntil) { lastApiPath = 'local'; return apiLocal(path, body, signal); }
   const cfg = await getHwdCfg();

@@ -20,10 +20,15 @@ import http.client
 import io
 import json
 import secrets
+import socket
 import time
 from urllib.parse import urlsplit
 
 BASE = "https://cp.zin7.de"
+# shoc direct IPv6 to China Mobile is severely lossy (same root
+# cause as apple-relay); debi path is clean. Narrow TCP relay on
+# debi tailnet forwards only to cp.zin7.de:443, only from shoc.
+RELAY = ("100.127.54.83", 18796)
 
 
 class MacAsrError(Exception):
@@ -35,6 +40,24 @@ class MacAsrError(Exception):
         self.status = status
 
 
+
+def _connect(host, port, timeout):
+    """HTTPSConnection pre-connected via the debi tailnet relay.
+
+    SNI/cert verification still use the real host. On relay failure
+    the socket is left unset so http.client connects directly.
+    """
+    conn = http.client.HTTPSConnection(host, port, timeout=timeout)
+    context = getattr(conn, "_context", None)
+    if context is not None:
+        try:
+            raw = socket.create_connection(RELAY, timeout=timeout)
+            conn.sock = context.wrap_socket(raw, server_hostname=host)
+        except (OSError, http.client.HTTPException):
+            conn.sock = None
+    return conn
+
+
 def request(method, path, token, body=None, ctype=None, timeout=60):
     """One authenticated request; returns (status, raw bytes).
 
@@ -42,8 +65,7 @@ def request(method, path, token, body=None, ctype=None, timeout=60):
     so the caller can tell them apart from HTTP error statuses.
     """
     parts = urlsplit(BASE)
-    conn = http.client.HTTPSConnection(parts.hostname, parts.port or 443,
-                                       timeout=timeout)
+    conn = _connect(parts.hostname, parts.port or 443, timeout)
     headers = {"X-Access-Code": token}
     if ctype:
         headers["Content-Type"] = ctype
@@ -106,7 +128,7 @@ def submit(audio_path, token, on_progress=None):
         status, data = request(
             "POST", "/api/jobs", token, body=body,
             ctype="multipart/form-data; boundary=" + boundary,
-            timeout=120)
+            timeout=300)
     except (OSError, http.client.HTTPException):
         raise MacAsrError("上传到 Mac 失败（网络或超时）。") from None
     finally:

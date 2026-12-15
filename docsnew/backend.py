@@ -6,6 +6,7 @@ urllib, and the data directory defaults to .runtime/docsnew_data
 (NOTES_DOCS_DIR still overrides)."""
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -231,6 +232,78 @@ def get_update_time(meta: dict, full_path: Path) -> int:
         return parse_meta_timestamp(meta, "updated_time", "updated_at", "updated") or now_timestamp()
 
 
+
+# --- tx domestic storage layer (2026-12-14, simplified) ---
+# shoc stays authoritative; personal-tier docs never leave shoc.
+# tx is a stateless token-verified storage mirror for daily docs:
+# the frontend prefers tx for daily read/write and falls back to
+# shoc, shoc pulls tx changes on its 1-minute timer, and tx refreshes
+# its mirror from shoc by manifest hash-diff (absence = tombstone,
+# personal docs appear only as id-only placeholders to purge copies).
+def _sha256_text(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+def _corpus_entries(with_content=False):
+    files, placeholders = [], []
+    root = Path(DOCS_DIR)
+    for full in sorted(root.rglob("*.md")):
+        try:
+            raw = full.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        meta, _ = parse_frontmatter(raw)
+        tier = str(meta.get("handling_tier") or "ordinary")
+        rel = full.relative_to(root).as_posix()
+        doc_id = str(meta.get("id") or full.stem)
+        if tier == "personal":
+            placeholders.append({"id": doc_id, "path": rel, "tier": tier})
+        else:
+            entry = {"id": doc_id, "path": rel, "tier": tier,
+                     "sha256": _sha256_text(raw), "size": len(raw.encode("utf-8"))}
+            if with_content:
+                entry["content"] = raw
+            files.append(entry)
+    return files, placeholders
+
+def docs_manifest():
+    files, placeholders = _corpus_entries()
+    return {"authority": "shoc", "files": files,
+            "personal_placeholders": placeholders}
+
+def docs_snapshot():
+    files, placeholders = _corpus_entries(with_content=True)
+    return {"authority": "shoc", "files": files,
+            "personal_placeholders": placeholders}
+
+def docs_file(rel_path):
+    """One non-personal doc body by corpus-relative path (tx diff fetch)."""
+    rel = str(rel_path or "").lstrip("/")
+    if not rel.endswith(".md") or ".." in rel.split("/"):
+        return None
+    full = (Path(DOCS_DIR) / rel).resolve()
+    if not str(full).startswith(str(Path(DOCS_DIR).resolve()) + os.sep):
+        return None
+    try:
+        raw = full.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    meta, _ = parse_frontmatter(raw)
+    if str(meta.get("handling_tier") or "ordinary") == "personal":
+        return None
+    return {"path": rel, "sha256": _sha256_text(raw), "content": raw}
+
+def tx_config():
+    token = ""
+    try:
+        creds = json.load(open("/srv/apphub/data/projects/vidlib/credentials.json"))
+        token = str(creds.get("cn_token") or "")
+    except Exception:
+        pass
+    return {"tx_bases": ["https://101.43.84.79/docs",
+                         "https://txs6.zin7.de/docs"],
+            "token": token, "authority": "shoc",
+            "personal_route": "shoc"}
+
 def write_atomic(path: Path, content: str) -> None:
     """同目录落盘并原子替换，避免保存中断留下半篇 Markdown。"""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -268,6 +341,7 @@ def build_doc_index(full_path: Path, rel_path: str, raw_content: str, meta: dict
         "title": str(meta.get("title") or full_path.stem),
         "status": status,
         "is_pinned": 1 if meta.get("pinned") else 0,
+        "handling_tier": str(meta.get("handling_tier") or "ordinary"),
         "optimized": 1 if meta.get("optimized") else 0,
         "original_id": str(meta.get("original_id") or ""),
         "tags": tags,
@@ -460,6 +534,20 @@ def get_original(doc_id):
         return error("没有保留的原文", 404)
     return jsonify({"id": doc_id, "content": text})
 
+# --- handling tiers (2026-12-12): personal|valuable|ordinary ---
+_TIER_PERSONAL_TITLE = ("日记", "体围", "就医行程", "购买体验", "无氧20",
+                        "心率表现", "总里程", "房产复盘", "月收入有限",
+                        "臀部肌腱", "挂号沟通", "体检", "病历", "银行卡",
+                        "身份证", "住址")
+
+def _auto_handling_tier(title: str) -> tuple[str, bool]:
+    """新文档默认三档；标题命中强个人信号升一档并标记待确认。"""
+    t = str(title or "")
+    if t.strip().lower().startswith(("heart", "中等价值av")) or \
+            any(k in t for k in _TIER_PERSONAL_TITLE):
+        return "personal", True
+    return "ordinary", False
+
 def save_document():
     data = json_body()
     doc_id, raw = data.get("id"), data.get("content", "")
@@ -488,6 +576,14 @@ def save_document():
             except (TypeError, ValueError, OverflowError):
                 created = now_timestamp()
         meta["id"] = doc_id
+        if not meta.get("handling_tier"):
+            if existing and existing.get("handling_tier"):
+                meta["handling_tier"] = existing["handling_tier"]
+            else:
+                tier, pending = _auto_handling_tier(meta.get("title"))
+                meta["handling_tier"] = tier
+                if pending:
+                    meta["handling_tier_pending"] = True
         update_meta_timestamp(meta, int(created), status)
         final_content = build_frontmatter(meta, body)
         try:
@@ -807,6 +903,15 @@ def handle(method, subpath, args, json_data):
     if seg and seg[0] == "skip":
         seg = seg[1:]
 
+    if method == "GET" and seg == ["tx-config"]:
+        return 200, tx_config()
+    if method == "GET" and seg == ["manifest"]:
+        return 200, docs_manifest()
+    if method == "GET" and seg == ["snapshot"]:
+        return 200, docs_snapshot()
+    if method == "GET" and seg == ["file"]:
+        item = docs_file(args_get("path"))
+        return (200, item) if item else (404, {"error": "not found"})
     if method == "POST" and seg == ["init"]:
         return _normalize(init_system())
     if method == "GET" and seg == ["documents"]:

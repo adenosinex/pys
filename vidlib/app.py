@@ -44,6 +44,22 @@ import mimetypes
 import urllib.parse
 import urllib.request
 from wsgiref.util import setup_testing_defaults
+try:
+    import feed_monitor as _feedmon
+except Exception:
+    _feedmon = None
+try:
+    import likes_zip as _likeszip
+except Exception:
+    _likeszip = None
+try:
+    import recommend as _rec
+except Exception:
+    _rec = None
+try:
+    import dedupe as _dedupe
+except Exception:
+    _dedupe = None
 
 # ------------------------------------------------------------ data dirs
 
@@ -3005,6 +3021,249 @@ def ext_handle(environ, start_response, params):
         return _json(start_response, "503 Service Unavailable",
                      {"ok": False})
     return _json(start_response, "404 Not Found", {"ok": False})
+
+
+
+# ------------------------------------------------- cn video hosting
+# Domestic data-plane hosting for the feed ZIP batch (magnet-style
+# split): shoc keeps the control plane (catalog, marks, batch
+# rotation, token), a domestic host mirrors the current batch ZIPs
+# and serves member bytes to the browser. One unified token
+# (credentials.json cn_token) covers manifest pull, pack download
+# and browser-request verification on the domestic side. Reached
+# from the internet via Caddy at /vidlib-api/cn/* (panel /web gate
+# cannot serve the domestic host). The manifest is built live from
+# zipmeta/batch.json, so batch rotation refreshes it with no extra
+# step; sha256/entry counts are cached per pack in cn_cache.json.
+
+CN_BASE = "https://shoc4.zin7.de/vidlib-api"
+# Domestic cache data-plane (tx, 5Mbps egress, 720p default
+# positioning): cache acceleration only; catalog/marks stay shoc.
+CN_CACHE_BASE = "https://101.43.84.79/vidlib"
+CN_CACHE_BASES = ["https://txs6.zin7.de/vidlib", CN_CACHE_BASE]
+_cn_domestic = {"at": 0, "state": None}
+
+
+def _cn_domestic_state():
+    """Domestic cache health, cached 60s; handed to the feed page
+    so playback prefers POST {base}/play for cached packs and
+    falls back to the shoc stream otherwise."""
+    now = time.time()
+    if _cn_domestic["state"] is not None \
+            and now - _cn_domestic["at"] < 60:
+        return _cn_domestic["state"]
+    # Outbound to tx: keep previous token during rotation transition
+    # (tx still recognises it); drop cn_token_prev after tx updates.
+    state = {"base": CN_CACHE_BASE, "bases": CN_CACHE_BASES,
+             "shoc_base": "https://shoc4.zin7.de/web/vidlib/",
+             "debi_base": "https://debi.zin7.de/web/vidlib/",
+             "token": _cred("cn_token_prev") or _cn_token(),
+             "ok": False, "packs": [], "batch_id": None}
+    for _b in CN_CACHE_BASES:
+        try:
+            req = urllib.request.Request(_b + "/health")
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                d = json.loads(resp.read().decode("utf-8"))
+            state["ok"] = bool(d.get("ok"))
+            state["packs"] = d.get("packs") or []
+            state["batch_id"] = d.get("batch_id")
+            if state["ok"]:
+                break
+        except Exception:
+            continue
+    _cn_domestic["at"] = now
+    _cn_domestic["state"] = state
+    return state
+
+
+def _cn_token():
+    tok = _cred("cn_token")
+    if not tok:
+        creds = _load_creds()
+        tok = secrets.token_urlsafe(32)
+        creds["cn_token"] = tok
+        _save_creds(creds)
+    return tok
+
+
+def _cn_check(environ, params):
+    given = (params.get("t") or environ.get("HTTP_X_CN_TOKEN")
+             or "")
+    auth = environ.get("HTTP_AUTHORIZATION") or ""
+    if not given and auth.lower().startswith("bearer "):
+        given = auth[7:].strip()
+    if not given:
+        return False
+    # Rotation transition: accept current and previous unified token
+    # until tx confirms the new value, then cn_token_prev is removed.
+    for cand in (_cn_token(), _cred("cn_token_prev")):
+        if cand and secrets.compare_digest(given, cand):
+            return True
+    return False
+
+
+def _cn_cors(environ):
+    origin = environ.get("HTTP_ORIGIN") or ""
+    host = urllib.parse.urlparse(origin).hostname or ""
+    if host == "zin7.de" or host.endswith(".zin7.de"):
+        return [("Access-Control-Allow-Origin", origin),
+                ("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS"),
+                ("Access-Control-Allow-Headers",
+                 "Authorization, Content-Type, Range, X-Cn-Token"),
+                ("Access-Control-Expose-Headers",
+                 "Content-Range, Accept-Ranges, Content-Length"),
+                ("Vary", "Origin")]
+    return []
+
+
+def _hwd_secret():
+    try:
+        with open(os.environ.get(
+                "HWD_SHARED_SECRET_FILE",
+                "/srv/apphub/code/python/zhihu-core/.runtime/"
+                "hwd-shared-secret")) as _f:
+            return _f.read().strip()
+    except OSError:
+        return ""
+
+
+def _stream_sig(rest, exp):
+    import hmac as _hmac
+    secret = _hwd_secret()
+    if len(secret) < 32:
+        return ""
+    return _hmac.new(bytes.fromhex(secret),
+                     ("%d|stream|%s" % (exp, rest)).encode("utf-8"),
+                     hashlib.sha256).hexdigest()
+
+
+def _stream_sig_ok(rest, params):
+    try:
+        exp = int(params.get("exp") or 0)
+    except (TypeError, ValueError):
+        return False
+    if exp <= int(time.time()) or exp > int(time.time()) + 3600:
+        return False
+    given = params.get("sig") or ""
+    expect = _stream_sig(rest, exp)
+    return bool(expect) and secrets.compare_digest(given, expect)
+
+
+def _cn_json(environ, start_response, status, obj):
+    body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    start_response(status,
+                   [("Content-Type", "application/json; charset=utf-8"),
+                    ("Content-Length", str(len(body))),
+                    ("Cache-Control", "no-store")] + _cn_cors(environ))
+    if environ.get("REQUEST_METHOD") == "HEAD":
+        return [b""]
+    return [body]
+
+
+def _cn_pack_info(path, local, cache):
+    key = _zip_key(path)
+    size = os.path.getsize(local)
+    mtime = int(os.path.getmtime(local))
+    ent = cache.get(key) or {}
+    if ent.get("size") != size or ent.get("mtime") != mtime \
+            or not ent.get("sha256"):
+        h = hashlib.sha256()
+        with open(local, "rb") as f:
+            while True:
+                chunk = f.read(1048576)
+                if not chunk:
+                    break
+                h.update(chunk)
+        import zipfile as _zf
+        with _zf.ZipFile(local) as z:
+            names = [n for n in z.namelist() if not n.endswith("/")]
+        vids = [n for n in names if n.rsplit(".", 1)[-1].lower()
+                in ("mp4", "mov", "mkv", "webm", "m4v")]
+        ent = {"size": size, "mtime": mtime, "sha256": h.hexdigest(),
+               "entries": len(names), "videos": len(vids)}
+        cache[key] = ent
+        cache["_dirty"] = True
+    return {"key": key, "name": path.rsplit("/", 1)[-1],
+            "archive_path": path, "size": size,
+            "sha256": ent["sha256"], "entries": ent["entries"],
+            "videos": ent["videos"],
+            "download_url": "%s/cn/pack/%s.zip?t=%s"
+                            % (CN_BASE, key, _cn_token())}
+
+
+def _cn_manifest():
+    batch = _zip_batch() or {}
+    cache_path = os.path.join(DATA_DIR, "zipmeta", "cn_cache.json")
+    try:
+        with open(cache_path, encoding="utf-8") as f:
+            cache = json.load(f)
+    except Exception:
+        cache = {}
+    packs = []
+    for path in batch.get("zips") or []:
+        local = (batch.get("local") or {}).get(path)
+        if local and os.path.isfile(local):
+            packs.append(_cn_pack_info(path, local, cache))
+    if cache.pop("_dirty", None):
+        try:
+            with open(cache_path, "w", encoding="utf-8") as f:
+                json.dump(cache, f, ensure_ascii=False)
+        except Exception:
+            pass
+    return {"ok": True, "batch_id": batch.get("batch_id"),
+            "generated_at": int(time.time()),
+            "refresh": "live from batch.json; rotation auto-refreshes",
+            "packs": packs,
+            "total_size": sum(p["size"] for p in packs)}
+
+
+def cn_handle(environ, start_response, params):
+    method = environ.get("REQUEST_METHOD", "GET")
+    path = environ.get("PATH_INFO", "") or ""
+    if method == "OPTIONS":
+        start_response("204 No Content", _cn_cors(environ))
+        return [b""]
+    if not _cn_check(environ, params):
+        # POST /cn/verify carries the token in the JSON body instead.
+        if path == "/cn/verify" and method == "POST":
+            given = str(_read_json(environ).get("token") or "")
+            ok = bool(given) and any(
+                cand and secrets.compare_digest(given, cand)
+                for cand in (_cn_token(), _cred("cn_token_prev")))
+            return _cn_json(environ, start_response,
+                            "200 OK" if ok else "401 Unauthorized",
+                            {"ok": ok})
+        return _cn_json(environ, start_response, "404 Not Found",
+                        {"ok": False, "error": "unauthorized"})
+    try:
+        if path == "/cn/health" and method in ("GET", "HEAD"):
+            batch = _zip_batch() or {}
+            return _cn_json(environ, start_response, "200 OK",
+                            {"ok": True, "batch_id": batch.get("batch_id"),
+                             "packs": len(batch.get("zips") or [])})
+        if path == "/cn/manifest.json" and method in ("GET", "HEAD"):
+            return _cn_json(environ, start_response, "200 OK",
+                            _cn_manifest())
+        if path == "/cn/verify" and method == "POST":
+            return _cn_json(environ, start_response, "200 OK",
+                            {"ok": True})
+        m = re.match(r"^/cn/pack/([0-9a-f]{12})\.zip$", path)
+        if m and method in ("GET", "HEAD"):
+            batch = _zip_batch() or {}
+            for pth, local in (batch.get("local") or {}).items():
+                if _zip_key(pth) == m.group(1) \
+                        and os.path.isfile(local):
+                    return _serve_file_range(environ, start_response,
+                                             local, "application/zip")
+            return _cn_json(environ, start_response, "404 Not Found",
+                            {"ok": False, "error": "pack_not_found",
+                             "hint": "batch rotated; pull manifest again"})
+    except Exception:
+        return _cn_json(environ, start_response,
+                        "503 Service Unavailable",
+                        {"ok": False, "error": "internal"})
+    return _cn_json(environ, start_response, "404 Not Found",
+                    {"ok": False, "error": "not_found"})
 
 
 # ------------------------------------------------------- subsonic
@@ -6135,6 +6394,7 @@ def _zip_items():
     if (not batch or any(pth not in _localmap for pth in paths)) and not _zip_batch_state["busy"]:
         threading.Thread(target=_zip_refresh_batch, daemon=True).start()
     state = _zip_state_map()
+    _dup_zids = _dedupe.marked_zids(DATA_DIR) if _dedupe else set()
     hcache, hcache_path = _zip_hhash_cache()
     hcache_before = len(hcache)
     hbudget = [0]
@@ -6151,6 +6411,8 @@ def _zip_items():
         if ext not in ZIP_VIDEO_EXTS:
             continue
         zid = "%s:%d" % (key, i)
+        if zid in _dup_zids:
+            continue
         st = state.get(zid) or {}
         title = m["name"].rsplit("/", 1)[-1]
         items.append({
@@ -6162,6 +6424,7 @@ def _zip_items():
             "seen": bool(st.get("seen_at")), "pos": st.get("play_pos") or 0,
             "mark": st.get("mark") or 0, "thumb": "",
             "stream": "api/zipplay/" + zid,
+            "cn_pack": key, "cn_member": m["name"],
             "short": m["size"] <= SHORT_MAX_BYTES,
             "cached": False, "is_zip": True, "local": bool(meta.get("local")),
         })
@@ -7837,9 +8100,11 @@ html,body{margin:0;height:100%;background:#000;color:#fff;font-family:system-ui,
 a{color:#fff;text-decoration:none}
 #topbar{position:fixed;top:0;left:0;right:0;z-index:25;height:calc(52px + env(safe-area-inset-top));padding-top:env(safe-area-inset-top);display:flex;align-items:center;background:linear-gradient(rgba(0,0,0,.42),rgba(0,0,0,.12) 72%,transparent);pointer-events:none}
 #topbar .home{pointer-events:auto;width:44px;text-align:center;font-size:26px;line-height:1;text-shadow:0 1px 4px rgba(0,0,0,.7)}
-#topbar .tabs{flex:1;display:flex;justify-content:center;gap:22px;font-size:16px;color:rgba(255,255,255,.72);text-shadow:0 1px 4px rgba(0,0,0,.7)}
-#topbar .tabs b{color:#fff;font-weight:700;position:relative}
-#topbar .tabs b:after{content:"";position:absolute;left:50%;bottom:-7px;width:22px;height:3px;border-radius:2px;background:#fff;transform:translateX(-50%)}
+#topbar .tabs{flex:1;display:flex;justify-content:center;align-items:center;gap:18px;min-width:0;pointer-events:auto}
+#topbar .tabs button{background:none;border:0;padding:6px 0;font-size:15px;line-height:1.2;color:rgba(255,255,255,.72);cursor:pointer;position:relative;white-space:nowrap;text-shadow:0 1px 4px rgba(0,0,0,.7);font-family:inherit}
+#topbar .tabs button.on{color:#fff;font-weight:700;font-size:16px}
+#topbar .tabs button.on:after{content:"";position:absolute;left:50%;bottom:-2px;width:22px;height:3px;border-radius:2px;background:#fff;transform:translateX(-50%)}
+@media(max-width:430px){#topbar .tabs{gap:13px}#topbar .tabs button{font-size:14px}#topbar .tabs button.on{font-size:15px}}
 #topbar button.ico{pointer-events:auto;width:42px;height:42px;border:0;background:transparent;color:#fff;font-size:21px;cursor:pointer;text-shadow:0 1px 4px rgba(0,0,0,.7)}
 #searchrow{position:fixed;top:calc(52px + env(safe-area-inset-top));left:10px;right:10px;z-index:26;display:none;gap:8px;align-items:center}
 #searchrow.open{display:flex}
@@ -7873,6 +8138,9 @@ a{color:#fff;text-decoration:none}
 .info .user{font-size:17px;font-weight:700;text-shadow:0 1px 4px rgba(0,0,0,.85)}
 .info .seenflag{display:none;color:#4ade80;font-size:14px;margin-left:2px}
 .info .seenflag.show{display:inline}
+.info .cnbadge{display:none;color:rgba(134,239,172,.75);font-size:10px;font-weight:400;margin-left:6px;opacity:.65;white-space:nowrap;vertical-align:middle;pointer-events:none;text-shadow:0 1px 2px rgba(0,0,0,.8)}
+.info .cnbadge.show{display:inline-block}
+.info .cnbadge.fb{color:rgba(252,211,77,.7)}
 .info .cap{font-size:14px;line-height:1.45;margin-top:6px;text-shadow:0 1px 4px rgba(0,0,0,.85);word-break:break-word;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .info .music{display:flex;align-items:center;gap:6px;margin-top:9px;font-size:13px;text-shadow:0 1px 4px rgba(0,0,0,.85)}
 .info .music .disc{width:22px;height:22px;border-radius:50%;background:#222;border:2px solid #555;display:inline-flex;align-items:center;justify-content:center;font-size:11px;flex:none;animation:spin 6s linear infinite}
@@ -7897,13 +8165,97 @@ a{color:#fff;text-decoration:none}
 #toast{position:fixed;left:50%;bottom:120px;transform:translateX(-50%);background:rgba(20,20,24,.9);padding:8px 16px;border-radius:999px;font-size:13.5px;display:none;z-index:30;white-space:nowrap}
 #loadpill{position:fixed;left:50%;bottom:calc(46px + env(safe-area-inset-bottom));transform:translateX(-50%);background:rgba(20,20,24,.82);padding:6px 12px;border-radius:999px;font-size:12.5px;display:none;z-index:29;white-space:nowrap}
 @media(min-width:760px){#feed{max-width:540px;margin:0 auto}#topbar,#searchrow,#bar{max-width:540px;left:50%;right:auto;transform:translateX(-50%);width:100%}#searchrow{width:calc(100% - 20px)}#bar{width:calc(100% - 20px)}}
+#sidenav{display:none}
+@media(min-width:1024px){
+body{background:#0b0b10}
+#sidenav{display:flex;flex-direction:column;position:fixed;left:0;top:0;bottom:0;width:216px;z-index:30;background:#121218;border-right:1px solid rgba(255,255,255,.08);padding:22px 14px;gap:6px;box-sizing:border-box}
+#sidenav .logo{font-size:20px;font-weight:800;padding:4px 10px 18px;color:#fff}
+#sidenav button,#sidenav a{display:block;text-align:left;background:none;border:0;color:rgba(255,255,255,.78);font-size:15px;padding:11px 12px;border-radius:10px;cursor:pointer;font-family:inherit;text-decoration:none}
+#sidenav button:hover,#sidenav a:hover{background:rgba(255,255,255,.07);color:#fff}
+#sidenav button.on{background:rgba(255,255,255,.12);color:#fff;font-weight:700}
+#sidenav .hint{margin-top:auto;color:rgba(255,255,255,.42);font-size:12px;line-height:1.7;padding:0 10px}
+#feed{left:calc(216px + (100vw - 216px - 540px)/2);width:540px;right:auto;max-width:none;margin:0}
+#topbar{left:216px;right:0;max-width:none;transform:none;width:auto}
+#searchrow,#bar{left:calc(216px + (100vw - 216px)/2)}
+}
+
+#mobnav{display:none}
+#pcarrows,#pcctrl,#pcpanel{display:none}
+@media(max-width:1023px){
+#mobnav{display:flex;position:fixed;left:0;right:0;bottom:0;z-index:28;height:calc(52px + env(safe-area-inset-bottom));padding-bottom:env(safe-area-inset-bottom);background:#000;border-top:1px solid rgba(255,255,255,.08);align-items:stretch}
+#mobnav button,#mobnav a{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;background:none;border:0;color:rgba(255,255,255,.65);font-size:11px;font-family:inherit;cursor:pointer;text-decoration:none;padding:0}
+#mobnav button.on{color:#fff;font-weight:700}
+#mobnav .mi{font-size:19px;line-height:1}
+#mobnav .pick{flex:none;width:46px;align-self:center;height:32px;margin:0 6px;border-radius:9px;background:linear-gradient(90deg,#25f4ee 0 12%,#fff 12% 88%,#fe2c55 88%);color:#000;font-size:18px;font-weight:800}
+.slide{top:0;bottom:calc(52px + env(safe-area-inset-bottom));border-radius:0}
+.actions{bottom:calc(84px + env(safe-area-inset-bottom))}
+.info{bottom:calc(62px + env(safe-area-inset-bottom))}
+#topbar a.ico{display:none}
+.act svg{fill:#fff;stroke:#fff}
+#toast{bottom:calc(120px + env(safe-area-inset-bottom))}
+}
+@media(min-width:1024px){
+#feed{top:64px;bottom:76px;border-radius:18px;box-shadow:0 18px 60px rgba(0,0,0,.55)}
+.slide{top:0;bottom:0;border-radius:18px}
+#searchrow{display:flex;top:10px;left:calc(216px + (100vw - 216px)/2);transform:translateX(-50%);width:min(440px,38vw);right:auto;max-width:none}
+#qcancel{display:none}
+#bsearch{display:none}
+#topbar .tabs{justify-content:flex-start;padding-left:18px}
+#pcarrows{display:flex;flex-direction:column;position:fixed;right:26px;top:50%;transform:translateY(-50%);z-index:28;background:rgba(28,28,36,.92);border:1px solid rgba(255,255,255,.12);border-radius:999px;overflow:hidden}
+#pcarrows button{width:46px;height:52px;background:none;border:0;color:#fff;font-size:20px;cursor:pointer}
+#pcarrows button+button{border-top:1px solid rgba(255,255,255,.12)}
+#pcctrl{display:flex;position:fixed;bottom:16px;left:calc(216px + (100vw - 216px)/2);transform:translateX(-50%);width:min(540px,calc(100vw - 280px));z-index:28;align-items:center;gap:6px;background:rgba(18,18,24,.92);border:1px solid rgba(255,255,255,.12);border-radius:14px;padding:8px 12px;box-sizing:border-box}
+#pcctrl button{background:none;border:0;color:#fff;font-size:17px;cursor:pointer;padding:6px 8px;font-family:inherit}
+#pcctrl .t{font-size:12.5px;color:rgba(255,255,255,.75);font-variant-numeric:tabular-nums;min-width:92px;text-align:center}
+#pcctrl .sp{flex:1}
+#pcpanel{position:fixed;right:86px;top:64px;bottom:76px;width:300px;z-index:27;background:#121218;border:1px solid rgba(255,255,255,.1);border-radius:16px;padding:16px;overflow:auto;box-sizing:border-box}
+#pcpanel.open{display:block}
+#pcpanel h3{margin:0 0 10px;font-size:15px}
+#pcpanel .cap2{font-size:13.5px;line-height:1.7;color:rgba(255,255,255,.85);white-space:pre-wrap;word-break:break-word}
+}
+
+
+/* dyv4-desktop measured layout (2026-12-14): topbar56 sidebar160 search600 stage100vw-228/100vh-70 */
+@media(min-width:1024px){
+body{background:#161823}
+#sidenav{top:56px;width:160px;background:#161823;border-right:0;padding:8px 10px 12px}
+#sidenav .logo{display:none}
+#sidenav button,#sidenav a{font-size:15px;padding:10px 12px;border-radius:8px}
+#sidenav button.on{background:#2c2e38}
+#topbar{left:0;height:56px;padding-top:0;background:#161823;pointer-events:auto}
+#topbar .home{width:160px;text-align:left;padding-left:28px;font-size:20px;font-weight:700}
+#topbar .tabs{justify-content:center;padding-left:0}
+#searchrow{top:7px;left:50%;width:min(600px,calc(100vw - 460px));height:42px}
+#searchrow input{height:42px;background:#393a44;border:1px solid #585961;border-radius:8px;padding:0 16px}
+#feed{left:160px;top:56px;width:calc(100vw - 228px);bottom:12px;border-radius:16px;box-shadow:none}
+.slide{border-radius:16px}
+.slide video.fgvideo.portrait{object-fit:contain}
+.actions{right:14px;bottom:110px;gap:22px;width:56px}
+.info{left:16px;right:90px;bottom:64px}
+#pcarrows{right:17px;background:#252632;border:0;border-radius:18px}
+#pcarrows button{width:34px;height:35px;font-size:16px}
+#pcarrows button+button{border-top:0}
+#pcctrl{left:calc(160px + (100vw - 228px)/2);bottom:12px;width:calc(100vw - 228px);height:45px;background:rgba(0,0,0,.45);border:0;border-radius:0 0 16px 16px;padding:0 16px}
+#pcpanel{right:84px;top:56px;bottom:12px}
+#bar{left:calc(160px + (100vw - 228px)/2)}
+}
 </style></head>
 <body>
+<aside id="sidenav"><div class="logo">vidlib</div>
+<button type="button" data-side-chan="guess_like">猜你喜欢</button>
+<button type="button" data-side-chan="guess_dislike">猜你不喜欢</button>
+<button type="button" data-side-chan="liked">喜欢</button>
+<button type="button" data-side-chan="orig">原始</button>
+<a href="./">资源库</a><a href="likes-zip">喜欢打包</a><a href="feed-monitor">实测监测</a>
+<button type="button" id="side-search">搜索</button>
+<button type="button" id="side-gear">筛选与设置</button>
+<div class="hint">电脑版布局<br>滚轮 / 方向键切换<br>空格暂停</div></aside>
 <div id="topbar">
   <a class="home" href="./" title="返回资源库">‹</a>
-  <div class="tabs"><span>关注</span><b>推荐</b><span>朋友</span></div>
+  <nav class="tabs" id="chanf" title="推荐频道"><button type="button" data-chan="guess_like" class="on">猜你喜欢</button><button type="button" data-chan="guess_dislike">猜你不喜欢</button><button type="button" data-chan="liked">喜欢</button><button type="button" data-chan="orig">原始</button></nav>
   <button id="bsearch" class="ico" title="搜索">⌕</button>
   <button id="gear" class="ico" title="筛选与设置">⚙</button>
+  <a class="ico" href="likes-zip" title="喜欢视频打包下载" style="text-decoration:none">❤⬇</a>
 </div>
 <div id="searchrow">
   <input id="q" type="search" placeholder="搜索标题 / 标签 / 来源" enterkeyhint="search">
@@ -7933,10 +8285,26 @@ a{color:#fff;text-decoration:none}
 <div id="feed"></div>
 <div id="loadpill">下一条加载中…</div>
 <div id="toast"></div>
+<nav id="mobnav"><button type="button" data-mob="home" class="on"><span class="mi">⌂</span>首页</button><button type="button" data-mob="dir"><span class="mi">▦</span>目录</button><button type="button" data-mob="pick" class="pick" title="选片搜索">＋</button><button type="button" data-mob="liked"><span class="mi">♥</span>喜欢</button><a href="likes-zip"><span class="mi">◉</span>我的</a></nav>
+<div id="pcarrows"><button type="button" id="pcup" title="上一条">⌃</button><button type="button" id="pcdown" title="下一条">⌄</button></div>
+<div id="pcctrl"><button type="button" id="pcplay" title="播放/暂停">⏸</button><span class="t" id="pctime">0:00 / 0:00</span><span class="sp"></span><button type="button" id="pcmute" title="静音">🔊</button><button type="button" id="pcpanelbtn" title="详情">💬</button><button type="button" id="pcfull" title="全屏">⛶</button></div>
+<aside id="pcpanel"><h3>详情</h3><div class="cap2" id="pcpanelbody"></div></aside>
+<script>
+(function(){var nav=document.getElementById("sidenav");if(!nav)return;
+function sync(){var on=document.querySelector("#chanf button.on");var c=on?on.dataset.chan:"";
+nav.querySelectorAll("[data-side-chan]").forEach(function(b){b.classList.toggle("on",b.dataset.sideChan===c);});}
+nav.querySelectorAll("[data-side-chan]").forEach(function(b){b.addEventListener("click",function(){
+var t=document.querySelector('#chanf button[data-chan="'+b.dataset.sideChan+'"]');if(t)t.click();setTimeout(sync,50);});});
+document.getElementById("side-search").addEventListener("click",function(){document.getElementById("bsearch").click();});
+document.getElementById("side-gear").addEventListener("click",function(){document.getElementById("gear").click();});
+document.getElementById("chanf").addEventListener("click",function(){setTimeout(sync,50);});sync();})();
+</script>
+
 <script>
 "use strict";
 const $=id=>document.getElementById(id);
 const feedEl=$("feed");
+const recSess="s"+Date.now().toString(36)+Math.random().toString(36).slice(2,8);
 let items=[],seed=Math.floor(Math.random()*1e9),offset=0,total=0,
     loading=false,done=false,endCardShown=false;
 let cur=-1;
@@ -7945,6 +8313,245 @@ try{const _m=localStorage.getItem("vidlibFeedMuted");if(_m!==null)muted=_m!=="0"
 function lsGet(k,d){try{const v=localStorage.getItem(k);return v===null?d:v;}catch(e){return d;}}
 function lsSet(k,v){try{localStorage.setItem(k,v);}catch(e){}}
 const blobs=new Map();let blobBytes=0;
+let cnState=null;
+function cnUsable(it){return !!(cnState&&cnState.ok&&it.cn_pack&&(cnState.packs||[]).indexOf(it.cn_pack)>=0);}
+/* cn dual-address (2026-12-14): tx IPv6 + IPv4, probe both
+   concurrently, faster ok wins and persists; play failure on the
+   chosen address retries the other before cn counts as failed. */
+function cnBases(){const b=(cnState&&cnState.bases&&cnState.bases.length)?cnState.bases.slice():[(cnState&&cnState.base)||"https://101.43.84.79/vidlib"];
+  const pref=lsGet("vidlibCnBase","");
+  if(pref&&b.indexOf(pref)>0){b.splice(b.indexOf(pref),1);b.unshift(pref);}
+  return b;}
+let cnProbeBusy=false;
+async function probeCn(){
+  if(cnProbeBusy||!cnState||!cnState.ok)return;cnProbeBusy=true;
+  const bases=cnBases();
+  const tries=bases.map(async b=>{
+    const ctl=new AbortController();const k=setTimeout(()=>ctl.abort(),4000);
+    const t0=performance.now();
+    try{const r=await fetch(b+"/health",{cache:"no-store",signal:ctl.signal});
+      if(!r.ok)throw new Error(r.status);
+      return {b:b,ms:performance.now()-t0};}
+    finally{clearTimeout(k);}});
+  const settled=await Promise.allSettled(tries);
+  const ok=settled.filter(x=>x.status==="fulfilled").map(x=>x.value)
+    .sort((a,b)=>a.ms-b.ms);
+  if(ok.length){cnState.base=ok[0].b;lsSet("vidlibCnBase",ok[0].b);}
+  cnProbeBusy=false;}
+/* Client-autonomous source decision (2026-12-13).
+   Policy: foreign links first (cheap traffic) when fast enough;
+   domestic direct is the anti-stall fallback only when the foreign
+   source is predicted to stall or has failed. Scores are EWMA of
+   measured first-byte time, throughput and failures, persisted. */
+const SRC_PRIOR={cn:{ff:1200,mbps:4.5,fail:0,ok:0},
+  shoc:{ff:3000,mbps:3.0,fail:0,ok:0},
+  debi:{ff:3500,mbps:2.5,fail:0,ok:0}};
+let srcScore=null;
+try{srcScore=JSON.parse(localStorage.getItem("vidlibSrcScore")||"null");}catch(e){}
+if(!srcScore||!srcScore.cn)srcScore=JSON.parse(JSON.stringify(SRC_PRIOR));
+for(const k in SRC_PRIOR)if(!srcScore[k])srcScore[k]=JSON.parse(JSON.stringify(SRC_PRIOR[k]));
+/* debi probe used to fail cross-origin and pile up ff penalty to ~9000,
+   permanently excluding it; reset a never-succeeded debi score. */
+if(srcScore.debi&&!srcScore.debi.ok&&srcScore.debi.ff>6000)srcScore.debi=JSON.parse(JSON.stringify(SRC_PRIOR.debi));
+function saveScore(){try{localStorage.setItem("vidlibSrcScore",JSON.stringify(srcScore));}catch(e){}}
+function noteSrc(src,ffMs,mbps,failed){
+  const s=srcScore[src];if(!s)return;
+  if(failed){s.fail=(s.fail||0)+1;s.ff=s.ff*0.7+9000*0.3;}
+  else{s.ok=(s.ok||0)+1;
+    if(ffMs>0)s.ff=s.ff*0.65+ffMs*0.35;
+    if(mbps>0)s.mbps=s.mbps*0.65+mbps*0.35;
+    s.fail=Math.max(0,(s.fail||0)-0.5);}
+  s.at=Date.now();saveScore();}
+function foreignOK(src){
+  const s=srcScore[src];
+  return s&&s.mbps>=2.2&&s.ff<=4500&&(s.fail||0)<2;}
+/* Playback-bitrate bar (user ruling 2026-12-13): a foreign link
+   only needs to roughly match the video's own bitrate; tx (cn)
+   is the realtime anti-stall fallback, not the default. Ahead /
+   prefetch items always go foreign first to save domestic traffic.
+   shoc and debi compete on equal footing by measured score. */
+function playMbps(it){
+  return (it.size&&it.duration)?it.size*8/it.duration/1e6:1.0;}
+function foreignEnough(src,it){
+  const s=srcScore[src];
+  return s&&s.mbps>=Math.max(0.8,playMbps(it)*1.15)
+    &&s.ff<=6000&&(s.fail||0)<2;}
+function foreignCands(it){
+  const c=["shoc"];
+  if(debiOK&&it.stream&&it.stream.indexOf("api/")==0)c.push("debi");
+  return c.sort((a,b)=>(srcScore[b].mbps||0)-(srcScore[a].mbps||0));}
+function bestForeign(it){
+  const c=foreignCands(it);
+  return c.find(x=>foreignEnough(x,it))||c[0];}
+function decideSources(it,urgent){
+  const avail=[];
+  if(cnUsable(it))avail.push("cn");
+  avail.push("shoc");
+  if(debiOK&&it.stream&&it.stream.indexOf("api/")==0)avail.push("debi");
+  const foreign=avail.filter(x=>x!=="cn")
+    .sort((a,b)=>(srcScore[b].mbps||0)-(srcScore[a].mbps||0));
+  let order,reason;
+  if(!urgent){
+    /* ahead/prefetch: foreign first, domestic only on failure.
+       Exploration: a probed-ok debi with few real samples takes
+       every other ahead fetch so it earns a measured score and
+       real monitor samples instead of losing on prior alone. */
+    order=foreign.concat(avail.indexOf("cn")>=0?["cn"]:[]);
+    reason="ahead-foreign-first";
+    if(debiOK&&foreign.indexOf("debi")>=0
+        &&(srcScore.debi.ok||0)<20&&(probeSeq++%2===1)){
+      order=["debi"].concat(foreign.filter(x=>x!=="debi"),
+        avail.indexOf("cn")>=0?["cn"]:[]);
+      reason="ahead-debi-explore";}
+  }else if(foreign.some(x=>foreignEnough(x,it))){
+    order=foreign.concat(avail.indexOf("cn")>=0?["cn"]:[]);
+    reason="foreign-matches-bitrate";
+  }else if(avail.indexOf("cn")>=0){
+    order=["cn"].concat(foreign);reason="cn-anti-stall-fallback";
+  }else{order=foreign;reason="foreign-only";}
+  return {order:order,reason:reason};}
+/* decision reporting, batched, idle-flushed */
+const decisionQ=[];
+let decisionTimer=null,lastChosen=null;
+function reportDecision(it,chosen,reason,ffMs,mbps,err){
+  if(lastChosen&&lastChosen!==chosen){
+    decisionQ.push({type:"switch",source:chosen,from:lastChosen,
+      to:chosen,reason:reason,item:String(it&&it.id||""),
+      cooldown_sec:0,
+      candidates:{cn:Math.round(srcScore.cn.ff)+"ms/"+srcScore.cn.mbps.toFixed(2)+"M",
+        shoc:Math.round(srcScore.shoc.ff)+"ms/"+srcScore.shoc.mbps.toFixed(2)+"M",
+        debi:Math.round(srcScore.debi.ff)+"ms/"+srcScore.debi.mbps.toFixed(2)+"M"},
+      ts:Date.now()/1000});}
+  lastChosen=chosen;
+  decisionQ.push({type:"decision",source:chosen,chosen:chosen,
+    reason:reason,item:String(it&&it.id||""),
+    first_frame_ms:Math.round(ffMs||0),
+    mbps:Math.round((mbps||0)*1000)/1000,error:err||"",
+    score_cn:Math.round(srcScore.cn.ff),score_shoc:Math.round(srcScore.shoc.ff),score_debi:Math.round(srcScore.debi.ff),
+    ts:Date.now()/1000});
+  if(decisionQ.length>=10)flushDecisions(false);
+  else{clearTimeout(decisionTimer);
+    decisionTimer=setTimeout(()=>flushDecisions(false),8000);}}
+function flushDecisions(beacon){
+  if(!decisionQ.length)return;
+  const batch=decisionQ.splice(0,50);
+  const body=JSON.stringify({events:batch});
+  if(beacon&&navigator.sendBeacon){
+    if(navigator.sendBeacon("api/feed-monitor",
+        new Blob([body],{type:"application/json"})))return;
+    decisionQ.unshift.apply(decisionQ,batch);return;}
+  fetch("api/feed-monitor",{method:"POST",keepalive:true,
+    headers:{"Content-Type":"application/json"},body:body})
+    .catch(()=>{});}
+/* Active source probing (user ruling 2026-12-13): on feed open
+   and every ~2 min the client concurrently probes shoc and debi
+   with a 256KB Range read of a real stream item, measuring
+   first-byte and throughput. Results feed the EWMA scores and are
+   reported as probe events; a probed-ok debi joins prefetch
+   competition (see decideSources exploration) so it produces
+   real samples. Small reads, never blocks playback. */
+let debiOK=false,probeAt=0,probeBusy=false,probeSeq=0;
+function probeItem(){
+  return items.find(it=>it.stream&&it.stream.indexOf("api/")===0
+      &&it.stream.indexOf("zipplay")>=0)
+    ||items.find(it=>it.stream&&it.stream.indexOf("api/")===0);}
+function reportProbe(src,ok,ffMs,mbps,bytes,err){
+  decisionQ.push({type:"probe",
+    source:src==="debi"?"debi":"shoc-zip",
+    reason:ok?"probe_ok":"probe_fail",
+    first_frame_ms:Math.round(ffMs||0),
+    mbps:Math.round((mbps||0)*1000)/1000,bytes:bytes||0,
+    error:err||"",
+    score_cn:Math.round(srcScore.cn.ff),
+    score_shoc:Math.round(srcScore.shoc.ff),
+    score_debi:Math.round(srcScore.debi.ff),
+    ts:Date.now()/1000});
+  clearTimeout(decisionTimer);
+  decisionTimer=setTimeout(()=>flushDecisions(false),3000);}
+async function probeOne(src,it){
+  const base=(cnState&&cnState.debi_base)
+    ||"https://debi.zin7.de/web/vidlib/";
+  const bases=src==="debi"?[base,"https://debi4.zin7.de/web/vidlib/"]:[null];
+  let lastErr="";
+  for(const b of bases){
+   const url=src==="debi"?b+it.stream:it.stream;
+   const ctl=new AbortController();
+   const killer=setTimeout(()=>ctl.abort(),20000);
+   const t0=performance.now();let firstByte=0,got=0;
+   try{
+    const r=await fetch(url,{
+      headers:src==="debi"?{}:{Range:"bytes=0-65535"},
+      credentials:src==="debi"?"include":"same-origin",
+      cache:"no-store",signal:ctl.signal});
+    firstByte=performance.now()-t0;
+    if(!r.ok)throw new Error(src+" "+r.status);
+    const ct=r.headers.get("Content-Type")||"";
+    if(ct.indexOf("text/html")>=0)throw new Error(src+" login-page");
+    const reader=r.body&&r.body.getReader?r.body.getReader():null;
+    if(reader){
+      while(got<65536){
+        const step=await reader.read();
+        if(step.done)break;
+        got+=step.value.length;}
+      try{reader.cancel();}catch(e){}
+    }else{got=(await r.blob()).size;}
+    if(got<8192)throw new Error(src+" short "+got);
+    const secs=Math.max(0.05,(performance.now()-t0)/1000);
+    const mbps=got*8/secs/1e6;
+    if(src==="debi"){debiOK=true;if(cnState)cnState.debi_base=b;}
+    noteSrc(src,firstByte,mbps,false);
+    reportProbe(src,true,firstByte,mbps,got,"");
+    clearTimeout(killer);return;
+   }catch(e){lastErr=String(e&&e.message||e).slice(0,40);
+    if(got>=8192){const secs=Math.max(0.05,(performance.now()-t0)/1000);
+      if(src==="debi")debiOK=true;
+      noteSrc(src,firstByte,got*8/secs/1e6,false);
+      reportProbe(src,true,firstByte,got*8/secs/1e6,got,"partial");
+      clearTimeout(killer);return;}
+   }finally{clearTimeout(killer);}}
+  if(src==="debi")debiOK=false;
+  noteSrc(src,0,0,true);
+  reportProbe(src,false,0,0,0,lastErr);}
+function probeSources(force){
+  if(probeBusy||document.hidden)return;
+  if(!force&&Date.now()-probeAt<110000)return;
+  const it=probeItem();if(!it)return;
+  probeAt=Date.now();probeBusy=true;
+  (async()=>{await probeOne("debi",it);await probeOne("shoc",it);})()
+    .finally(()=>{probeBusy=false;});}
+setInterval(()=>probeSources(false),120000);
+/* non-immediate scheduler: marks/seen/progress/cn-state/prefetch
+   yield while the current video is buffering. */
+const idleQ=[];
+let idleTimer=null;
+function playbackBusy(){
+  const v=slideVideo(cur);
+  if(!v||v.paused||v.ended)return false;
+  if(v.readyState<3)return true;
+  return bufferedAhead(v)<2.5;}
+function scheduleIdle(fn,maxDelay){
+  idleQ.push({fn:fn,deadline:Date.now()+(maxDelay||5000)});
+  pumpIdle();}
+function pumpIdle(){
+  clearTimeout(idleTimer);
+  const now=Date.now();
+  while(idleQ.length&&(!playbackBusy()||idleQ[0].deadline<=now)){
+    const job=idleQ.shift();
+    try{job.fn();}catch(e){}}
+  if(idleQ.length)idleTimer=setTimeout(pumpIdle,700);}
+document.addEventListener("visibilitychange",()=>{
+  if(document.hidden){
+    while(idleQ.length){try{idleQ.shift().fn();}catch(e){}}
+    flushDecisions(true);}});
+function setCnBadge(sec,it){
+  const b=sec?sec.querySelector(".cnbadge"):null;if(!b)return;
+  if(it._cn==="direct"){b.textContent="● 国内";b.title="国内直连·720p";b.className="cnbadge show";}
+  else if(it._cn==="fallback"||it._cn==="shoc"){b.textContent="● shoc";b.title="shoc 链接";b.className="cnbadge show fb";}
+  else if(it._cn==="debi"){b.textContent="● debi";b.title="debi 链接";b.className="cnbadge show fb";}
+  else if(cnUsable(it)){b.textContent="● 国内";b.title="国内缓存·720p";b.className="cnbadge show";}
+  else{b.textContent="";b.className="cnbadge";}}
+setInterval(()=>{scheduleIdle(async()=>{try{const d=await (await fetch("api/cn-state")).json();
+  if(d&&d.cn){cnState=d.cn;probeCn();}probeSources(false);}catch(e){}},30000);},60000);
 const inflight=new Map();
 const BLOB_BUDGET=160*1024*1024;
 const AHEAD=10;
@@ -7957,26 +8564,89 @@ function regBlob(it,b){
   if(!blobs.has(it.id))blobBytes+=it.size;
   blobs.set(it.id,u);
   const m=manifest();
-  m[it.id]={size:it.size,at:Date.now(),stream:it.stream};
+  m[it.id]={size:it.size,at:Date.now(),stream:it.stream,origin:it._cn||(m[it.id]&&m[it.id].origin)||""};
   saveManifest(m);
   return u;}
-function fetchShort(it){
+async function fetchFromSource(it,src){
+  const ctl=new AbortController();
+  const ffBudget=Math.max(4000,Math.min(12000,srcScore[src].ff*3));
+  const t0=performance.now();
+  let firstByte=0,stallTimer=null;
+  const armStall=()=>{clearTimeout(stallTimer);
+    stallTimer=setTimeout(()=>ctl.abort(),9000);};
+  const ffTimer=setTimeout(()=>{if(!firstByte)ctl.abort();},ffBudget);
+  armStall();
+  try{
+    let r;
+    if(src==="cn"){
+      let cnErr=null;
+      for(const cb of cnBases()){
+        try{
+          r=await fetch(cb+"/play",{method:"POST",signal:ctl.signal,
+            headers:{"Content-Type":"application/json"},
+            body:JSON.stringify({token:cnState.token,
+              pack_key:it.cn_pack,member:it.cn_member})});
+          if(r.ok){cnState.base=cb;lsSet("vidlibCnBase",cb);cnErr=null;break;}
+          cnErr=new Error("cn "+r.status);r=null;
+        }catch(e){cnErr=e;if(ctl.signal.aborted)throw e;}
+      }
+      if(!r)throw cnErr||new Error("cn unreachable");
+    }else if(src==="debi"){
+      const base=(cnState&&cnState.debi_base)||"https://debi.zin7.de/web/vidlib/";
+      r=await fetch(base+it.stream,{credentials:"include",signal:ctl.signal});
+    }else{
+      r=await fetch(it.stream,{signal:ctl.signal});
+    }
+    firstByte=performance.now()-t0;clearTimeout(ffTimer);
+    if(!r.ok)throw new Error(src+" "+r.status);
+    const reader=r.body&&r.body.getReader?r.body.getReader():null;
+    let blob;
+    if(reader){
+      const chunks=[];let got=0;
+      while(true){
+        const step=await reader.read();
+        if(step.done)break;
+        chunks.push(step.value);got+=step.value.length;armStall();}
+      blob=new Blob(chunks,{type:r.headers.get("Content-Type")||"video/mp4"});
+    }else{blob=await r.blob();}
+    clearTimeout(stallTimer);
+    const secs=Math.max(0.05,(performance.now()-t0)/1000);
+    const mbps=blob.size*8/secs/1e6;
+    noteSrc(src,firstByte,mbps,false);
+    return {blob:blob,ff:firstByte,mbps:mbps};
+  }catch(e){
+    clearTimeout(ffTimer);clearTimeout(stallTimer);
+    noteSrc(src,0,0,true);
+    throw e;}}
+function fetchShort(it,urgent){
   if(blobs.has(it.id))return Promise.resolve(blobs.get(it.id));
   if(inflight.has(it.id))return inflight.get(it.id);
   const p=(async()=>{
     if(storeOK){
       try{const c=await caches.open(CACHE_NAME);
         const hit=await c.match(it.stream);
-        if(hit)return regBlob(it,await hit.blob());
+        if(hit){const mo=(manifest()[it.id]||{}).origin;
+          if(mo)it._cn=mo;
+          return regBlob(it,await hit.blob());}
       }catch(e){storeOK=false;}}
-    const r=await fetch(it.stream);
-    if(!r.ok)throw new Error("fetch failed");
-    const b=await r.blob();
-    if(storeOK){
-      try{const c=await caches.open(CACHE_NAME);
-        await c.put(it.stream,new Response(b.slice(0),{headers:{"Content-Type":b.type||"video/mp4"}}));
-      }catch(e){}}
-    return regBlob(it,b);})();
+    const dec=decideSources(it,urgent);
+    let lastErr=null;
+    for(const src of dec.order){
+      try{
+        const got=await fetchFromSource(it,src);
+        it._cn=(src==="cn")?"direct":src;
+        reportDecision(it,src,dec.reason,got.ff,got.mbps,"");
+        const b=got.blob;
+        if(storeOK){
+          try{const c=await caches.open(CACHE_NAME);
+            await c.put(it.stream,new Response(b.slice(0),{headers:{"Content-Type":b.type||"video/mp4"}}));
+          }catch(e){}}
+        return regBlob(it,b);
+      }catch(e){
+        lastErr=e;
+        reportDecision(it,src,dec.reason+"-failed",0,0,String(e&&e.message||e).slice(0,40));
+      }}
+    throw lastErr||new Error("fetch failed");})();
   inflight.set(it.id,p);
   p.catch(()=>{}).finally(()=>inflight.delete(it.id));
   return p;}
@@ -7987,7 +8657,11 @@ function fmtDur(s){s=Math.max(0,Math.round(s||0));const m=Math.floor(s/60);retur
 function toast(t){const el=$("toast");el.textContent=t;el.style.display="block";setTimeout(()=>el.style.display="none",1800);}
 let pillTimer=null;
 function loadPill(){const el=$("loadpill");el.style.display="block";clearTimeout(pillTimer);pillTimer=setTimeout(()=>el.style.display="none",1200);}
-async function jpost(u,obj){try{await fetch(u,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(obj)});}catch(e){}}
+function jpost(u,obj){
+  const maxDelay=u.indexOf("progress")>=0?15000:5000;
+  scheduleIdle(()=>{fetch(u,{method:"POST",keepalive:true,
+    headers:{"Content-Type":"application/json"},
+    body:JSON.stringify(obj)}).catch(()=>{});},maxDelay);}
 function syncMuteButtons(){
   const t=muted?"🔇":"🔊";
   document.querySelectorAll(".mutebtn .em").forEach(b=>{b.textContent=t;});}
@@ -8085,13 +8759,18 @@ let navLockUntil=0;
 function animateTo(target){
   navLockUntil=Date.now()+450;
   const old=cur;
+  if(old>=0&&old!==target&&items[old]&&!items[old].seen&&!seenSent.has(items[old].id)){
+    const os=slideEl(old);if(os)markSeen(os,items[old],true);}
   cur=target;pendingSkip=-1;
   render(0,true);
   activate(target);
-  if(old>=0&&old!==target)setTimeout(()=>deactivate(old),200);}
+  if(old>=0&&old!==target)deactivate(old);}
 let lastManualAt=0;
-function tryMove(dir,auto){
+function tryMove(dir,auto,force){
   if(cur<0)return;
+  if(force){const t=neighbor(cur,dir);
+    if(t<0){if(dir>0&&!done){loadMore();loadPill();}return;}
+    animateTo(t);return;}
   if(!auto&&Date.now()<navLockUntil){render(0,true);return;}
   if(auto&&Date.now()-lastManualAt<600)return;
   if(!auto)lastManualAt=Date.now();
@@ -8103,24 +8782,34 @@ function tryMove(dir,auto){
   render(0,true);
   pendingSkip=target;pendingAt=Date.now();if(!auto)loadPill();}
 function fmtLikes(n){if(n>=10000){const w=(n/10000).toFixed(1);return (w.endsWith(".0")?w.slice(0,-2):w)+"万";}return String(n);}
+function recRefreshQueue(){
+  // Session correction: drop not-yet-shown queue so next page is
+  // re-ranked with the fresh explicit signal.
+  if(chanVal()==="orig"||cur<0)return;
+  const keep=Math.min(items.length,cur+4);
+  items=items.slice(0,keep);
+  Array.from(feedEl.children).forEach(sec=>{
+    if(+sec.dataset.idx>=keep)sec.remove();});
+  offset=keep;done=false;
+  setTimeout(loadMore,350);}
 function toggleLike(it,likeBtn,dislikeBtn){
   const nm=it.mark===1?0:1;it.mark=nm;
-  jpost("api/mark",{id:it.id,mark:nm,title:it.title});
+  jpost("api/mark",{id:it.id,mark:nm,title:it.title,sess:recSess});recRefreshQueue();
   likeBtn.classList.toggle("liked",nm===1);
   if(nm===1)dislikeBtn.classList.remove("on");}
 function toggleDislike(it,likeBtn,dislikeBtn,idx,sec){
   if(it.mark===2){
-    it.mark=0;jpost("api/mark",{id:it.id,mark:0,title:it.title});
+    it.mark=0;jpost("api/mark",{id:it.id,mark:0,title:it.title,sess:recSess});
     dislikeBtn.classList.remove("on");return;}
-  it.mark=2;jpost("api/mark",{id:it.id,mark:2,title:it.title});
+  it.mark=2;jpost("api/mark",{id:it.id,mark:2,title:it.title,sess:recSess});
   dislikeBtn.classList.add("on");
   likeBtn.classList.remove("liked");
   if(!it.seen)markSeen(sec,it,true);
-  tryMove(1,true);}
+  tryMove(1,true,true);recRefreshQueue();}
 function markSeen(sec,it,ns){
   it.seen=ns;
   if(ns)seenSent.add(it.id);else seenSent.delete(it.id);
-  jpost("api/seen",{id:it.id,seen:ns,title:it.title});
+  jpost("api/seen",{id:it.id,seen:ns,title:it.title,sess:recSess});
   const fl=sec.querySelector(".seenflag");
   if(fl)fl.classList.toggle("show",ns);}
 function buildSlide(it,idx){
@@ -8167,6 +8856,8 @@ function buildSlide(it,idx){
   const sflag=document.createElement("span");
   sflag.className="seenflag"+(it.seen?" show":"");sflag.textContent=" ✓";
   user.appendChild(sflag);
+  const cnb=document.createElement("span");cnb.className="cnbadge";
+  user.appendChild(cnb);
   const cap=document.createElement("div");cap.className="cap";
   if(it.search_query){const ta=document.createElement("a");ta.textContent=it.title;ta.href="https://www.douyin.com/jingxuan/search/"+encodeURIComponent(it.search_query);ta.target="_blank";ta.rel="noopener";ta.style.color="inherit";ta.style.textDecoration="none";ta.onclick=e=>e.stopPropagation();cap.appendChild(ta);}else{cap.textContent=it.title;}
   const music=document.createElement("div");music.className="music";
@@ -8218,11 +8909,12 @@ function buildSlide(it,idx){
   const heartpop=document.createElement("div");heartpop.className="heartpop";
   heartpop.innerHTML='<svg viewBox="0 0 24 24"><path d="M12 21s-7.5-4.7-9.5-9C1 8.5 3 5 6.5 5c2 0 3.5 1 4.5 2.5l1 1.2 1-1.2C14 6 15.5 5 17.5 5 21 5 23 8.5 21.5 12c-2 4.3-9.5 9-9.5 9z"/></svg>';
   sec.appendChild(heartpop);
+  setCnBadge(sec,it);
   sec._video=v;sec._bigplay=bigplay;sec._spinner=spinner;sec._heartpop=heartpop;
   sec._likeBtn=likeBtn;sec._dislikeBtn=dislikeBtn;
   v.addEventListener("timeupdate",()=>{
     updateProg();
-    if(v.currentTime>=3&&!seenSent.has(it.id))markSeen(sec,it,true);});
+    if(v.currentTime>=1&&!seenSent.has(it.id))markSeen(sec,it,true);});
   v.addEventListener("loadedmetadata",()=>{
     sec._lastProg=Date.now();
     if(v.videoHeight>v.videoWidth)v.classList.add("portrait");
@@ -8243,6 +8935,8 @@ function buildSlide(it,idx){
   v.addEventListener("pause",()=>{
     if(idx===cur&&sec._state==="ready")bigplay.style.display="flex";});
   v.addEventListener("play",()=>{
+    if(idx!==cur){v.pause();return;}
+    pauseOthers(idx);
     if(navigator.wakeLock&&!wakeLock)
       navigator.wakeLock.request("screen").then(w=>wakeLock=w).catch(()=>{});});
   v.addEventListener("ended",()=>{
@@ -8299,10 +8993,27 @@ function ensureLoaded(idx){
   if(it.short&&blobs.has(it.id)){
     assignSrc(idx,blobs.get(it.id),true);
   }else{
-    assignSrc(idx,url);}
+    /* Foreign-first (shoc/debi equal competition): stream the best
+       foreign link by Range for first frame. Ahead items never pull
+       domestic traffic; the current item only falls back to tx when
+       no foreign link matches the playback bitrate, and even then
+       the foreign stream starts now while the cn blob swaps in. */
+    const bf=bestForeign(it);
+    const dbase=(cnState&&cnState.debi_base)||"https://debi.zin7.de/web/vidlib/";
+    it._cn=bf;setCnBadge(sec,it);
+    assignSrc(idx,bf==="debi"?dbase+it.stream:url);
+    if(idx===cur)v.play().catch(()=>{});
+    if(it.short&&!blobs.has(it.id)&&!inflight.has(it.id)){
+      const urgent=idx===cur&&cnUsable(it)
+        &&!foreignCands(it).some(x=>foreignEnough(x,it));
+      const kick=()=>{fetchShort(it,urgent)
+        .then(u=>onBlobReady(idx,u)).catch(()=>{});};
+      if(urgent)kick();else scheduleIdle(kick,20000);}}
   clearTimeout(sec._watch);
   sec._watch=setTimeout(function check(){
     if(sec._state!=="loading")return;
+    if(inflight.has(it.id)&&Date.now()-(sec._loadStart||0)<45000){
+      sec._watch=setTimeout(check,1000);return;}
     if(v.readyState>=2){sec._state="ready";return;}
     if(v.readyState>=1&&v.videoWidth===0&&Date.now()-(sec._loadStart||0)>6000){markBad(idx);return;}
     if(v.error||v.networkState===3){markBad(idx);return;}
@@ -8371,6 +9082,7 @@ function preloadChain(){
     n=neighbor(n,1);if(n<0||isEnd(n))break;
     const it=items[n];if(!it)continue;
     if(it.short&&!blobs.has(it.id)){
+      if(playbackBusy()){preloadTimer=setTimeout(preloadChain,800);return;}
       if(inflight.has(it.id))return;
       if(blobBytes+it.size>BLOB_BUDGET)return;
       const idx=n;
@@ -8380,10 +9092,11 @@ function preloadChain(){
     }
   }
   const cit=items[cur],cv=slideVideo(cur);
-  if(cit&&cit.short&&!blobs.has(cit.id)&&cv&&cv.readyState<4&&!inflight.has(cit.id)){
+  if(cit&&cit.short&&!blobs.has(cit.id)&&cv&&cv.readyState<4&&!inflight.has(cit.id)&&!playbackBusy()){
     fetchShort(cit).then(u=>{onBlobReady(cur,u);preloadChain();})
       .catch(()=>{preloadTimer=setTimeout(preloadChain,1500);});
   }}
+function pauseOthers(except){document.querySelectorAll("#feed video.fgvideo").forEach(v=>{const sec=v.closest(".slide");if(!sec||+sec.dataset.idx!==except){if(!v.paused)v.pause();}});}
 function activate(idx){
   if(isEnd(idx)){
     Array.from(feedEl.children).forEach(s=>{const v=s.querySelector("video.fgvideo");if(v&&!v.paused)v.pause();});
@@ -8391,6 +9104,7 @@ function activate(idx){
   const sec=slideEl(idx);if(!sec)return;
   const v=slideVideo(idx);if(!v)return;
   curSince=Date.now();
+  pauseOthers(idx);
   ensureLoaded(idx);
   v.muted=muted;
   if(sec._bigplay)sec._bigplay.style.display="none";
@@ -8482,17 +9196,22 @@ function addEndCard(){
   sec.appendChild(b2);
   feedEl.appendChild(sec);}
 async function loadMore(){
-  if(loading||done)return;loading=true;
+  if(loading||done)return;
+  if(cur>=0&&items.length-cur>4&&playbackBusy()){
+    setTimeout(loadMore,900);return;}
+  loading=true;
   try{
     const qs=new URLSearchParams({mode:$("mode").value,
       seen:$("seenf").value,mark:$("markf").value,src:$("srcf").value,lib:$("libf").value,q:$("q").value.trim(),
-      seed:seed,offset:offset,limit:12});
+      seed:seed,offset:offset,limit:12,channel:chanVal(),sess:recSess});
     const d=await (await fetch("api/feed?"+qs)).json();
+    if(d.cn){cnState=d.cn;probeCn();}
     total=d.total;
-    d.items.forEach(it=>{items.push(it);
+    d.items.forEach(it=>{if(items.some(x=>x.id===it.id))return;items.push(it);
       const s=buildSlide(it,items.length-1);
       feedEl.appendChild(s);});
     offset+=d.items.length;
+    if(items.length)probeSources(false);
     if(d.done)done=true;
     if(done)addEndCard();
     if(cur<0&&items.length){cur=0;render(0,false);activate(0);}
@@ -8505,6 +9224,7 @@ async function loadMore(){
 function reset(){
   items=[];offset=0;total=0;done=false;endCardShown=false;cur=-1;pendingSkip=-1;
   seed=Math.floor(Math.random()*1e9);seenSent.clear();
+  pauseOthers(-1);
   feedEl.innerHTML="";
   loadMore();}
 let serverQ="";
@@ -8524,12 +9244,16 @@ function applyClientSearch(needle){
     if(order.length){cur=order[0];render(0,false);activate(cur);}}
   else render(0,false);
   if(needle&&shown===0)toast("没有找到相关视频");}
+let qTimer=null;
+function runSearch(){serverQ=$("q").value.trim();reset();}
+{const _qg=$("qgo");if(_qg)_qg.onclick=runSearch;}
 $("q").addEventListener("input",()=>{
-  const val=$("q").value;
-  if(!val.trim()&&serverQ){serverQ="";reset();return;}
-  applyClientSearch(val);});
+  const val=$("q").value.trim();
+  clearTimeout(qTimer);
+  if(!val){if(serverQ){serverQ="";reset();}else applyClientSearch("");return;}
+  qTimer=setTimeout(runSearch,450);});
 $("q").addEventListener("keydown",e=>{
-  if(e.key==="Enter"){e.preventDefault();serverQ=$("q").value.trim();reset();}
+  if(e.key==="Enter"){e.preventDefault();clearTimeout(qTimer);runSearch();}
   if(e.key==="Escape"){$("q").value="";clearSearch();}});
 function clearSearch(){
   if(serverQ){serverQ="";reset();}
@@ -8538,16 +9262,22 @@ function syncRandBtn(){
   const on=$("mode").value==="random";
   $("randtoggle").textContent=on?"随机顺序：开":"随机顺序：关";
   lsSet("vidlibFeedRandom",on?"1":"0");}
+let curChan="guess_like";
+function chanVal(){return curChan;}
+function setChan(v){if(!["guess_like","guess_dislike","liked","orig"].includes(v))v="guess_like";curChan=v;document.querySelectorAll("#chanf button").forEach(b=>b.classList.toggle("on",b.dataset.chan===v));}
 function saveFilters(){
   lsSet("vidlibFeedMode",$("mode").value);
   lsSet("vidlibFeedSeen",$("seenf").value);
   lsSet("vidlibFeedMark",$("markf").value);
   lsSet("vidlibFeedSrc",$("srcf").value);
-  lsSet("vidlibFeedLib",$("libf").value);}
+  lsSet("vidlibFeedLib",$("libf").value);
+  lsSet("vidlibFeedChan",chanVal());}
 function restoreFilters(){
   const set=(id,key)=>{const v=lsGet(key,null);
     if(v!==null){const el=$(id);if(el)el.value=v;}};
   set("markf","vidlibFeedMark");
+  if(lsGet("vidlibFeedChanV3",null)===null){lsSet("vidlibFeedChanV3","1");lsSet("vidlibFeedChan","guess_like");}
+  setChan(lsGet("vidlibFeedChan","guess_like"));
   set("libf","vidlibFeedLib");
   $("mode").value=lsGet("vidlibFeedRandom","1")==="0"?"new":"random";
   syncRandBtn();}
@@ -8557,6 +9287,7 @@ $("randtoggle").onclick=()=>{$("mode").value=$("mode").value==="random"?"new":"r
 $("seenf").onchange=()=>{saveFilters();reset();};
 $("markf").onchange=()=>{saveFilters();reset();};
 $("srcf").onchange=()=>{saveFilters();reset();};
+$("chanf").onclick=e=>{const b=e.target.closest("button[data-chan]");if(!b||b.dataset.chan===curChan)return;setChan(b.dataset.chan);saveFilters();reset();};
 $("libf").onchange=()=>{saveFilters();reset();};
 document.addEventListener("keydown",e=>{
   if(e.repeat)return;
@@ -8572,12 +9303,48 @@ document.addEventListener("keydown",e=>{
   if(lk==="z"){const b=sec.querySelector(".act.like");if(b)b.click();}
   else{const b=sec.querySelector(".act.dislike");if(b)b.click();}});
 document.addEventListener("visibilitychange",()=>{
-  if(document.hidden){const v=slideVideo(cur);
-    if(v&&!v.paused)v.pause();}});
+  if(document.hidden)pauseOthers(-1);});
 restoreFilters();
 refreshRouteSeg();
 syncMuteButtons();
 loadMore();
+</script>
+<script>
+(function(){
+function curVideo(){var sl=document.querySelector(".slide.on");return sl?sl.querySelector("video"):null;}
+function chanClick(c){var t=document.querySelector('#chanf button[data-chan="'+c+'"]');if(t)t.click();}
+var mob=document.getElementById("mobnav");
+if(mob){mob.addEventListener("click",function(e){var b=e.target.closest("[data-mob]");if(!b)return;
+var k=b.dataset.mob;
+if(k==="home")chanClick("guess_like");
+else if(k==="liked")chanClick("liked");
+else if(k==="dir")document.getElementById("gear").click();
+else if(k==="pick")document.getElementById("bsearch").click();});}
+function syncMob(){if(!mob)return;var on=document.querySelector("#chanf button.on");var c=on?on.dataset.chan:"";
+mob.querySelectorAll("[data-mob]").forEach(function(b){b.classList.toggle("on",(b.dataset.mob==="home"&&c==="guess_like")||(b.dataset.mob==="liked"&&c==="liked"));});}
+setInterval(syncMob,600);syncMob();
+function key(k){if(document.activeElement&&document.activeElement.blur)document.activeElement.blur();
+document.dispatchEvent(new KeyboardEvent("keydown",{key:k,bubbles:true}));}
+var up=document.getElementById("pcup"),dn=document.getElementById("pcdown");
+if(up)up.onclick=function(){key("ArrowUp");};
+if(dn)dn.onclick=function(){key("ArrowDown");};
+var pp=document.getElementById("pcplay");
+if(pp)pp.onclick=function(){var v=curVideo();if(!v)return;if(v.paused)v.play();else v.pause();};
+var pm=document.getElementById("pcmute");
+if(pm)pm.onclick=function(){var sl=document.querySelector(".slide.on");var b=sl?sl.querySelector(".mutebtn"):null;if(b)b.click();};
+var pf=document.getElementById("pcfull");
+if(pf)pf.onclick=function(){document.getElementById("bfull").click();};
+var panel=document.getElementById("pcpanel"),pb=document.getElementById("pcpanelbtn");
+if(pb)pb.onclick=function(){panel.classList.toggle("open");};
+function fmt(t){if(!isFinite(t)||t<0)t=0;var m=Math.floor(t/60),x=Math.floor(t%60);return m+":"+(x<10?"0":"")+x;}
+setInterval(function(){var v=curVideo();if(!v)return;
+if(pp)pp.textContent=v.paused?"▶":"⏸";
+var te=document.getElementById("pctime");if(te)te.textContent=fmt(v.currentTime)+" / "+fmt(v.duration);
+if(pm)pm.textContent=v.muted?"🔇":"🔊";
+if(panel&&panel.classList.contains("open")){var sl=document.querySelector(".slide.on");
+var info=sl?sl.querySelector(".info"):null;
+document.getElementById("pcpanelbody").textContent=info?info.innerText:"";}},500);
+})();
 </script>
 </body></html>
 """
@@ -8586,8 +9353,11 @@ loadMore();
 def page_feed(base_href=""):
     base_tag = ('<base href="%s">' % _esc(base_href)) \
         if base_href else ""
-    return FEED_PAGE.replace("__BASE_TAG__", base_tag) \
+    body = FEED_PAGE.replace("__BASE_TAG__", base_tag) \
         .replace("__LIB_OPTIONS__", _lib_options_html()).encode("utf-8")
+    if _feedmon is not None:
+        body = _feedmon.inject(body)
+    return body
 
 
 _ENTRY_COLS = (
@@ -14855,6 +15625,60 @@ def application(environ, start_response):
     if path == "/ext" or path.startswith("/ext/"):
         return ext_handle(environ, start_response, params)
 
+    # debi relay: thin forwarding layer on debi (standby vidlib off)
+    # calls back here with the unified token server-side; browser
+    # reaches debi via its panel gate. Whitelist feed paths only.
+    # Signed direct stream (2026-12-15): hwd play-resolve mints
+    # short-lived HMAC URLs so playback bytes go browser->shoc/debi
+    # directly, never relayed through hwd. Reached via nginx
+    # /vidlib-api/stream/* (prefix stripped). Stream paths only.
+    if path.startswith("/stream/"):
+        rest = path[len("/stream/"):]
+        if method == "OPTIONS":
+            start_response("204 No Content", _cn_cors(environ))
+            return [b""]
+        if not _stream_sig_ok(rest, params):
+            return _json(start_response, "404 Not Found", {"ok": False})
+        if not rest.startswith(("api/zipplay/", "api/favplay/",
+                                "api/pnplay/", "api/pndirect/")) \
+                and not re.fullmatch(r"(thumb|file)/[A-Za-z0-9_-]+",
+                                     rest):
+            return _json(start_response, "404 Not Found", {"ok": False})
+        environ["vidlib.signed_stream_exp"] = params.get("exp")
+        _orig_sr = start_response
+        def start_response(status, headers, exc_info=None):
+            return _orig_sr(status, list(headers) + _cn_cors(environ),
+                            exc_info)
+        path = "/" + rest
+        environ["PATH_INFO"] = path
+
+    if path.startswith("/cn/relay/"):
+        if not _cn_check(environ, params):
+            return _json(start_response, "404 Not Found", {"ok": False})
+        rest = path[len("/cn/relay/"):]
+        # feed-hwd (2026-12-15): whitelist extended to the feed
+        # surface only (monitor ingest, zip batch/default/list,
+        # fav/pn streams, thumbs, file). thumb/file are single
+        # hash segments -- no slash, no traversal.
+        if rest not in ("api/feed", "api/cn-state", "api/mark",
+                        "api/seen", "api/progress",
+                        "api/feed-monitor", "api/zip-list",
+                        "api/zip-default", "api/zip-batch/refresh") \
+                and not rest.startswith(("api/zipplay/",
+                                         "api/favplay/",
+                                         "api/pnplay/",
+                                         "api/pndirect/")) \
+                and not re.fullmatch(r"(thumb|file)/[A-Za-z0-9_-]+",
+                                     rest):
+            return _json(start_response, "404 Not Found", {"ok": False})
+        path = "/" + rest
+        environ["PATH_INFO"] = path
+
+    # Domestic video hosting: unified token, via Caddy at
+    # /vidlib-api/cn/* (prefix stripped before it gets here).
+    if path == "/cn" or path.startswith("/cn/"):
+        return cn_handle(environ, start_response, params)
+
     # Script uploads: own token, reached via Caddy at
     # /vidlib-api/up/* (prefix stripped before it gets here).
     # Reuses the /api/uploads/* handlers below with token auth.
@@ -14888,6 +15712,37 @@ def application(environ, start_response):
         return _json(start_response, "200 OK",
                      {"ok": True, "authenticated": True,
                       "via": "platform", "username": "platform"})
+
+    if path == "/api/hwd-token" and method == "GET":
+        # Mint a 1h feed-hwd token for the hwd integration API
+        # (browser -> https://139.9.100.221/feed-api/). Same HMAC
+        # format/secret as u3magnet/zhihu hwd tokens; panel session
+        # already authenticated this request. Secret never logged.
+        base = "https://139.9.100.221/feed-api"
+        secret = ""
+        if os.environ.get("VIDLIB_HWD", "1") != "0":
+            try:
+                with open(os.environ.get(
+                        "HWD_SHARED_SECRET_FILE",
+                        "/srv/apphub/code/python/zhihu-core/.runtime/"
+                        "hwd-shared-secret")) as _f:
+                    secret = _f.read().strip()
+            except OSError:
+                secret = ""
+        if len(secret) < 32:
+            return _json(start_response, "200 OK",
+                         {"ok": True, "enabled": False})
+        import hmac as _hmac
+        exp = int(time.time()) + 3600
+        scope_b64 = base64.urlsafe_b64encode(
+            b"feed-hwd").decode("ascii").rstrip("=")
+        sig = _hmac.new(bytes.fromhex(secret),
+                        ("%d|feed-hwd" % exp).encode("utf-8"),
+                        hashlib.sha256).hexdigest()
+        return _json(start_response, "200 OK",
+                     {"ok": True, "enabled": True, "base": base,
+                      "token": "v1.%d.%s.%s" % (exp, scope_b64, sig),
+                      "expires_at": exp})
 
     if path.startswith("/images/viewnow/"):
         return _viewnow_proxy(environ, start_response,
@@ -15108,6 +15963,58 @@ def application(environ, start_response):
                                   ("Content-Length", str(len(body)))])
         return [body]
 
+    if _likeszip is not None:
+        _lz = _likeszip.handle(globals(), environ, start_response,
+                               path, method, params, base_href)
+        if _lz is not None:
+            return _lz
+
+    if _dedupe is not None:
+        _dd = _dedupe.handle(globals(), environ, start_response,
+                             path, method, params, base_href)
+        if _dd is not None:
+            return _dd
+
+    if path == "/api/rec-stats" and method == "GET":
+        return _json(start_response, "200 OK",
+                     {"ok": True,
+                      "rec": _rec.stats(DATA_DIR) if _rec else None})
+
+    if path == "/api/feed-monitor" and method == "POST":
+        if _feedmon is None:
+            return _json(start_response, "503 Service Unavailable",
+                         {"ok": False})
+        n = _feedmon.ingest(DATA_DIR, _read_json(environ),
+                            environ.get("HTTP_USER_AGENT", ""))
+        return _json(start_response, "200 OK", {"ok": True, "n": n})
+
+    if path == "/api/feed-monitor/summary" and method == "GET":
+        if _feedmon is None:
+            return _json(start_response, "503 Service Unavailable",
+                         {"ok": False})
+        return _json(start_response, "200 OK",
+                     _feedmon.summary(DATA_DIR, params.get("days", 7)))
+
+    if path == "/api/feed-monitor/events" and method == "GET":
+        if _feedmon is None:
+            return _json(start_response, "503 Service Unavailable",
+                         {"ok": False})
+        return _json(start_response, "200 OK",
+                     _feedmon.events(DATA_DIR, params.get("days", 7),
+                                     params.get("limit", 200)))
+
+    if path in ("/feed-monitor", "/feed-monitor/") and method == "GET":
+        if _feedmon is None:
+            start_response("503 Service Unavailable",
+                           [("Content-Type", "text/plain")])
+            return [b"monitor unavailable"]
+        body = _feedmon.page_html(DATA_DIR, params.get("days", 7))
+        start_response("200 OK",
+                       [("Content-Type", "text/html; charset=utf-8"),
+                        ("Cache-Control", "no-cache"),
+                        ("Content-Length", str(len(body)))])
+        return [body]
+
     if path in ("/feed", "/feed/") and method == "GET":
         body = page_feed(base_href)
         start_response("200 OK", [("Content-Type", "text/html; charset=utf-8"),
@@ -15296,8 +16203,15 @@ def application(environ, start_response):
                            [("Content-Type", "text/plain")])
             return [b"not found"]
         if entry.get("src") == "zip":
-            start_response("302 Found",
-                           [("Location", "/web/vidlib/api/pnplay/" + bid)])
+            _exp = environ.get("vidlib.signed_stream_exp")
+            if _exp:
+                _rest = "api/pnplay/" + bid
+                _loc = ("https://shoc4.zin7.de/vidlib-api/stream/"
+                        + _rest + "?exp=%s&sig=%s"
+                        % (_exp, _stream_sig(_rest, int(_exp))))
+            else:
+                _loc = "/web/vidlib/api/pnplay/" + bid
+            start_response("302 Found", [("Location", _loc)])
             return [b""]
         try:
             url = _pnb_play_download_url(entry["file"])
@@ -16070,11 +16984,18 @@ def application(environ, start_response):
                     (name, exts, i, 1 if not exts else 0))
         return _json(start_response, "200 OK", {"ok": True})
 
+    if path == "/api/cn-state" and method == "GET":
+        return _json(start_response, "200 OK",
+                     {"ok": True, "cn": _cn_domestic_state()})
     if path == "/api/feed" and method == "GET":
         mode = params.get("mode") or "random"
         seen_f = params.get("seen") or "unseen"
         mark_f = params.get("mark") or ""
         src_f = params.get("src") or "vpsod"
+        channel = params.get("channel") or "guess_like"
+        if channel not in ("guess_like", "guess_dislike", "liked", "orig"):
+            channel = "orig"
+        rec_sess = (params.get("sess") or "")[:64]
         if src_f not in ("drive", "playnow", "vpsod", "all", "fav"):
             src_f = "vpsod"
         q = (params.get("q") or "").strip()
@@ -16225,7 +17146,9 @@ def application(environ, start_response):
                     seen_dks.update(x.get("dks") or [])
                 if x["mark"] == 2:
                     disliked_dks.update(x.get("dks") or [])
-            if mode == "random" and zv_items:
+            rec_chan = channel in ("guess_like", "guess_dislike", "liked") \
+                and _rec is not None
+            if mode == "random" and zv_items and not rec_chan:
                 # True random order: stable input order first, then a
                 # seeded shuffle (filtering happens after, so seen/mark
                 # changes while scrolling cannot reshuffle pages).
@@ -16234,16 +17157,39 @@ def application(environ, start_response):
             if q:
                 ql = q.lower()
                 zv_items = [x for x in zv_items if ql in x["title"].lower()]
-            if seen_f == "unseen":
+            if rec_chan and channel == "liked":
+                pass  # liked channel shows all liked, seen or not
+            elif seen_f == "unseen":
                 zv_items = [x for x in zv_items if not x["seen"]]
             elif seen_f == "seen":
                 zv_items = [x for x in zv_items if x["seen"]]
-            if mark_f == "liked":
+            if rec_chan and channel == "liked":
+                zv_items = [x for x in zv_items if x["mark"] == 1]
+            elif rec_chan:
+                # guess channels: unmarked only; liked lives in its
+                # own channel, disliked never re-enters.
+                zv_items = [x for x in zv_items if x["mark"] == 0]
+            elif mark_f == "liked":
                 zv_items = [x for x in zv_items if x["mark"] == 1]
             elif mark_f == "disliked":
                 zv_items = [x for x in zv_items if x["mark"] == 2]
             elif mark_f != "any":
                 zv_items = [x for x in zv_items if x["mark"] != 2]
+            if rec_chan and zv_items:
+                try:
+                    zv_items = _rec.order(DATA_DIR, zv_items, channel,
+                                          session=rec_sess, seed=seed)
+                except Exception:
+                    pass
+        # Domestic cache partial: surface cached-pack items first so
+        # playback actually hits tx while the big pack still syncs.
+        # Stable sort keeps seeded shuffle within each group.
+        try:
+            _cnp = set(_cn_domestic_state().get("packs") or [])
+        except Exception:
+            _cnp = set()
+        if _cnp and zv_items and channel == "orig":
+            zv_items.sort(key=lambda x: 0 if x.get("cn_pack") in _cnp else 1)
         fav_items = []
         if src_f == "fav":
             try:
@@ -16289,7 +17235,7 @@ def application(environ, start_response):
         kept_keys = set()
         for m in merged:
             dks = set(m.get("dks") or [])
-            if seen_f == "unseen" and dks & seen_dks:
+            if seen_f == "unseen" and channel != "liked" and dks & seen_dks:
                 continue
             if mark_f not in ("any", "disliked") and dks & disliked_dks:
                 continue
@@ -16344,6 +17290,7 @@ def application(environ, start_response):
                              daemon=True).start()
         return _json(start_response, "200 OK",
                      {"ok": True, "items": items, "total": total,
+                      "cn": _cn_domestic_state(),
                       "done": offset + len(page) >= total})
 
     if path == "/api/seen" and method == "POST":
@@ -16352,6 +17299,9 @@ def application(environ, start_response):
         if _is_zv_id(rid):
             zid = rid[3:]
             _zip_ensure(zid, (data.get("title") or "")[:200])
+            if _rec is not None and data.get("seen"):
+                _rec.record_event(DATA_DIR, zid, "seen",
+                                  (data.get("sess") or "")[:64])
             with _db() as conn:
                 conn.execute(
                     "UPDATE zip_state SET seen_at = ? WHERE zid = ?",
@@ -16403,6 +17353,11 @@ def application(environ, start_response):
                         "UPDATE zip_state SET mark = ?, mark_at = ? "
                         "WHERE zid = ?",
                         (mark, now if mark else 0, zid))
+            if _rec is not None:
+                _rec.record_event(
+                    DATA_DIR, zid,
+                    {0: "unmark", 1: "like", 2: "dislike"}[mark],
+                    (data.get("sess") or "")[:64])
             if mark == 1:
                 threading.Thread(target=_fav_build, daemon=True).start()
             return _json(start_response, "200 OK",

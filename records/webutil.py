@@ -8,7 +8,7 @@ import re
 STATUS = {200: "200 OK", 201: "201 Created", 204: "204 No Content",
           206: "206 Partial Content", 400: "400 Bad Request",
           401: "401 Unauthorized", 404: "404 Not Found",
-          409: "409 Conflict", 416: "416 Range Not Satisfiable",
+          409: "409 Conflict", 410: "410 Gone", 416: "416 Range Not Satisfiable",
           500: "500 Internal Server Error",
           503: "503 Service Unavailable"}
 

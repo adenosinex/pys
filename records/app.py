@@ -287,7 +287,7 @@ INDEX_HTML = """<!doctype html>
     <a class="card" href="assert"><div class="t">资产看板</div><div class="d">资产条目与凭证图</div></a>
     <a class="card" href="cloud"><div class="t">云端日常</div><div class="d">日常数据同步页</div></a>
     <a class="card" href="exercise"><div class="t">运动记录</div><div class="d">健身配置与记录</div></a>
-    <a class="card" href="health-record"><div class="t">健康记录</div><div class="d">食物、睡眠、状态与敏感项的私人记录</div></a>
+    <a class="card" href="https://app.shoc.zin7.de/site/health/"><div class="t">健康记录</div><div class="d">食物、睡眠、状态与敏感项的私人记录</div></a>
   </div>
 
   <section style="margin-top:26px;background:#161a22;border:1px solid #232a37;border-radius:12px;padding:16px 14px">
@@ -520,7 +520,9 @@ def application(environ, start_response):
     if path == "/" and method == "GET":
         return _page_response(start_response, INDEX_HTML)
     if path == "/health-record" and method == "GET":
-        return _page_response(start_response, HEALTH_PAGE)
+        # health merged into PocketBase 8092 (2026-12-12); old page retired
+        start_response("302 Found", [("Location", "https://app.shoc.zin7.de/site/health/"), ("Content-Length", "0")])
+        return [b""]
     if path == "/health-manifest.json" and method == "GET":
         return json_response(start_response, {
             "name": "健康记录", "short_name": "健康记录",
@@ -569,7 +571,9 @@ def application(environ, start_response):
     if path == "/api/credentials" and method in ("GET", "POST"):
         return handle_credentials(environ, start_response, method)
     if path.startswith("/api/health/"):
-        return mod_health.api(environ, start_response)
+        return json_response(start_response,
+                             {"ok": False, "error": "gone",
+                              "message": "健康记录已合并至新页面，旧接口停用。"}, 410)
     if path == "/api/daily_stats" and method in ("GET", "POST"):
         return mod_stats.daily_main(environ, start_response)
     if path == "/api/daily_stats/export" and method == "GET":
